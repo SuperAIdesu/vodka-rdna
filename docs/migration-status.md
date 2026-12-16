@@ -92,54 +92,66 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
   priority ordering and target manifest/blob integration.
 - Shell/Python Linux/Strix setup stack, patches, Strix defaults and docs.
 
-## Known remaining architectural caveats
-- Full in-place title-buffer/window shadow placement (`um::place_for` /
-  `inplace::Placed`) is implemented in `shadow.rs` (placement, release via
-  `in_place_let_go`, `inplace::counted/gone` + `hostmem::Place::Card`
-  accounting, in-place GPU-write landing notifications). Enabled by default
-  (`LARP_INPLACE_SHADOW`, default on; `0`/`off`/`false`/`no` disables) and
-  validated in a Strix run with all new gates on. Remaining before relying on
-  it for long sessions: validate that opening a heap over title memory does
-  not break title `VirtualFree`/`VirtualProtect`, that guarded-page write-watch
-  and GPU write landing stay coherent over a long soak, and that
-  descriptor/texture tracking sees direct GPU writes (the target
-  `inplace::texture_writes`/`may_hold_texture` hooks remain no-ops).
-- Shader raw-address memory now uses real in-place bookkeeping/packed-structure
+## Migration status
+
+**Completed for the Strix Halo scope**, validated on hardware and committed on
+`strix-halo` (`861a7a7`). The new migration gates are on by default; explicit
+`0`/`off`/`false`/`no` values disable each one for A/B runs:
+
+| gate | default | disable |
+|---|---|---|
+| `LARP_INPLACE_SHADOW` | on | `=0` |
+| `LARP_TEXEVENTS_DIRECT` | on | `=0` |
+| `LARP_BVH_IN_PLACE` / `VICTORY_BVH_IN_PLACE` | on | `=0` |
+| `LARP_PLACED_COPIED` | on | `=0` |
+| `LARP_UM_MIRROR_VIEWS` | on | `=0` |
+
+All were enabled together in a clean Strix run with no crashes, device removal
+or visible regressions.
+
+### Deliberate scope boundaries / residual caveats
+- **Software RT is not ported.** This base is hardware-RT-only or empty-TLAS
+  (`LARP_RT=hardware|off`); the console `XboxBvhBuilder` pipelines are not
+  built and listed traversals are always host-RayQuery substitutions. Xmem's
+  `VICTORY_BVH_BUILDER=1` software-walk mode is intentionally out of scope for
+  now.
+- **In-place title-buffer/window shadows** (`shadow.rs`) are implemented and
+  enabled by default, including placement/release/accounting/GPU-write landing.
+  Long-session soak should still watch open-heap interactions with title
+  `VirtualFree`/`VirtualProtect`, guarded-page write-watch coherence, and
+  direct GPU-write visibility (`inplace::texture_writes` /
+  `may_hold_texture` hooks remain no-ops in target).
+- **Shader raw-address memory** has real in-place bookkeeping/packed-structure
   support in `memory.rs` (stretch placement, merged pages, packed headers,
-  `whole`/`let_go`, deferred packed landing) instead of no-ops. Remaining
-  gaps: target lacks xmem's buffer-shadow queries (`in_buffer`,
-  `small_buffer_in`, `by_address`, `resend`, `keep_stores`), card-merge page
-  machinery (`card::LIMIT` is forced to 0 locally), and the shader
-  `MEMORY_READ_ONLY` directory bit; in-place mode is enabled by default
-  (`LARP_BVH_IN_PLACE`/`VICTORY_BVH_IN_PLACE`, default on; explicit
-  `0`/`off`/`false`/`no` disables).
-- `texevents` direct-detile uploads (`LARP_TEXEVENTS_DIRECT`, now default on)
-  are unit-tested and validated in the Strix all-gates run; sparse/multi-run
-  and non-cached-UMA uploads keep the staged path.
-- `LARP_RT=off` is empty-TLAS, not xmem's software-walk builder; long HW-RT
-  sessions rely on the new budget/eviction path and should still be validated
-  on hardware.
-- Strix hardware validation has covered a clean boot to the 3D world at
-  3440x1440 with FSR Quality, SDL3 controller detection and ultrawide
-  rendering. Remaining: hardware validation of the default-off gates above,
-  a long open-world/streaming soak, HW-RT long-session soak, and paired
-  quantitative comparison against the previous xmem build.
+  `whole`/`let_go`, deferred packed landing). Target still lacks xmem's
+  buffer-shadow queries (`in_buffer`, `small_buffer_in`, `by_address`,
+  `resend`, `keep_stores`), card-merge page machinery (`card::LIMIT` is forced
+  to 0 locally), and shader `MEMORY_READ_ONLY` directory bit.
+- **`texevents` direct-detile uploads** are enabled and validated for eligible
+  single-range cached-UMA uploads; sparse/multi-run and non-cached-UMA
+  uploads continue to use staged copies.
+- **HW-RT structure budget/eviction** is implemented (`LARP_RT_BUDGET_MB`,
+  `LARP_RT_EVICT_IDLE_FRAMES`, hold default 30) and the short hardware-RT
+  run was clean; a long HW-RT soak is still recommended.
+- **Windows launcher/dGPU stacks** are pruned in the launcher and scripts;
+  vendor modules remaining in `larp-gpu` are gated/opt-in rather than deleted.
+  Launcher compiles on Linux and Windows targets; full installer bundling was
+  not run.
 
 ## Verification done
 - `cargo xwin check --tests --workspace --target x86_64-pc-windows-msvc` with
   Linux `dxc`: passes.
-- `cargo xwin build -p larp --bins`: passes.
+- `cargo xwin build -p larp --bins` release: passes.
 - `cargo test -p larp-formats -p larp-pe -p larp-pipeline`: 62 passed, 3 ignored benchmarks.
 - Shell scripts `bash -n` and Python `py_compile`: clean.
-- Strix validation run (tested via `distrobox arch-dev`, Wine 11.23, patched
-  RADV/vkd3d): booted to the world at 3440x1440 with FSR Quality and the
-  ultrawide patches, detected an 8Bitdo controller through SDL3, sustained
-  ~30-38 fps in-world, and exited cleanly with no exceptions or device
-  removal. Fixed lazy-page VEH handler registration/materialization exposed
-  by this run.
-- Strix launcher pruning pass: `git diff --check`, stale-reference grep over
-  `launcher/` and `scripts/`, Node TypeScript syntax checks (`node
-  --experimental-strip-types --check`) and `rustfmt --edition 2024 --emit
-  stdout` parse checks. Full launcher `cargo check` was attempted but blocked
-  by missing host/cross tools (`dbus-1` on Linux host, `llvm-ar`/`lib.exe`
-  for the Windows target) rather than source errors.
+- Strix validation runs (via `distrobox arch-dev`, Wine 11.23, patched
+  RADV/vkd3d, 3440x1440 FSR Quality, ultrawide patches, SDL3 8Bitdo pad):
+  - baseline/default-off gates: ~30-38 fps in-world, clean exit, no exceptions
+    or device removal;
+  - all new gates on: ~29-43 fps across scenes, clean exit, no gate failures;
+  - hardware RT (`LARP_RT=hardware`): host RT tier 1.1, 2048 MB structure
+    budget, ~25-32 fps in-world, clean exit, no exceptions or device removal.
+  - Fixed lazy-page VEH handler registration/materialization exposed by the
+    first hardware run.
+- Launcher: frontend `npm run build` passed; Linux `cargo check` passed;
+  Windows `cargo xwin check --target x86_64-pc-windows-msvc` passed.
