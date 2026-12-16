@@ -1255,6 +1255,110 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
     *last = (black, drawn, last.2);
 }
 
+/// A run of destination pages: how they are mapped (0 pool pages from
+/// `start` on, 1 pool page `start` each, 2 unmapped, 3 left as they are)
+/// and how many.
+#[repr(C)]
+pub(crate) struct PageRange {
+    kind: u32,
+    start: u32,
+    count: u32,
+}
+
+/// The ranges mapped from a destination address on.
+#[repr(C)]
+pub(crate) struct PageBatch {
+    destination: u64,
+    count: u32,
+    ranges: *const PageRange,
+}
+
+/// Bytes per mapped page.
+const PAGE: u64 = 64 << 10;
+
+/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
+/// pages of a pool (memory the title mapped physical pages into) at the
+/// batches' addresses. The title streams textures into pool pages and maps
+/// them into its tiled heap this way (ranges of one constant page or of
+/// unmapped pages). Done at once: every earlier submission has run.
+extern "system" fn copy_page_mappings(
+    _this: This,
+    count: u32,
+    batches: *const PageBatch,
+    pool: u64,
+    pool_pages: u32,
+    _flags: u32,
+) -> HRESULT {
+    let Some(plan) = crate::resource::page_planner() else {
+        return E_INVALIDARG;
+    };
+    if batches.is_null() && count > 0 {
+        return E_INVALIDARG;
+    }
+    let batches = (count > 0).then(|| {
+        // SAFETY: the title passes `count` batches.
+        unsafe { std::slice::from_raw_parts(batches, count as usize) }
+    });
+    let mut ok = true;
+    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+    let mut map = |to: u64, from: u64, len: u64| {
+        gathered.push((to, from, len));
+        true
+    };
+    for b in batches.into_iter().flatten() {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let mut at = b.destination;
+        for r in ranges {
+            let len = u64::from(r.count) * PAGE;
+            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let source = pool + u64::from(r.start) * PAGE;
+            ok &= match r.kind {
+                0 if inside(r.count) => map(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
+                2 => map(at, 0, len),
+                3 => true,
+                _ => false,
+            };
+            at += len;
+        }
+    }
+    if !ok {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
+    }
+    let planned = plan(&gathered);
+    // Only a card-visible bind can change what the card has mapped; a bind
+    // of pages the card never wanted is hidden, and RADV leaves unmaps
+    // alone (`keep`). Without that change there is nothing to order against
+    // pending submissions, so the apply runs with no vkd3d drain.
+    let needs = gathered
+        .iter()
+        .any(|&(at, from, len)| from != 0 && crate::um::lazy::any_wanted(at as usize, len as usize));
+    let apply: Box<dyn FnOnce() + Send> = Box::new(move || {
+        crate::host::NEEDED[usize::from(needs)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if needs {
+            // Order the card-visible rebinding behind pending work.
+            crate::host::settle_now(crate::queues::WHY_SETUP);
+        }
+        let done = match crate::host::host() {
+            Some(host) if needs => host.queue_drained(planned),
+            _ => planned(),
+        };
+        if !done {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a page mapping failed"));
+        }
+    });
+    apply();
+    S_OK
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1265,7 +1369,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 14] = [
+const METHODS: [(usize, *const ()); 15] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1277,9 +1381,7 @@ const METHODS: [(usize, *const ()); 14] = [
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
     (26, desc as *const ()),                 // 0xd0
-    // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
-    // it, and it does not run (`crate::pager`); a call is said by the
-    // slot's report.
+    (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100

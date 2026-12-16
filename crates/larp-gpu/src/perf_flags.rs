@@ -50,11 +50,21 @@ pub(crate) fn heap_grow_one() -> bool {
 
 /// Read-only title textures committed not resident and made resident by the
 /// paging queue, the host queues waiting for it (`crate::residency`,
-/// `LARP_ASYNC_RESIDENT`, default on).
+/// `LARP_ASYNC_RESIDENT`). Strix Halo default: off — WDDM paging-queue
+/// residency is a dGPU mechanism and is opt-in (`=1`) for A/B runs.
 #[inline]
 pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ASYNC_RESIDENT").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        tracing::info!(on, "perf: asynchronous residency of new read-only textures (LARP_ASYNC_RESIDENT)");
+        on
+    })
 }
 
 /// Refill spares in the background once a quarter of the arena is used.

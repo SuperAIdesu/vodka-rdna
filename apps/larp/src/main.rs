@@ -16,6 +16,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod warm;
 mod weather;
 
 use std::path::PathBuf;
@@ -158,6 +159,27 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Make host D3D12 pipelines for the title's recorded creations
+    /// (`LARP_CACHE_DIR/pipelines`) ahead of a run, in child processes so a
+    /// driver compiler crash or hang costs one pipeline.
+    Warm {
+        /// Internal worker mode: record numbers this process makes.
+        #[arg(long, hide = true)]
+        these: Option<String>,
+        /// Processes compiling batches at once (default: 2/3 of logical
+        /// cores, capped by commit headroom).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Make at most this many pipelines.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Ignore the warm-done list and try every pipeline again.
+        #[arg(long)]
+        again: bool,
+        /// Only pipelines drawn/used in earlier runs (and quad variants).
+        #[arg(long)]
+        used: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -259,6 +281,13 @@ fn main() -> Result<()> {
             pipelines,
             jobs,
         } => translate::prepare_shaders(paths, pipelines, jobs),
+        Command::Warm {
+            these,
+            jobs,
+            limit,
+            again,
+            used,
+        } => warm::run(jobs, limit, again, used, these),
         Command::Run {
             exe,
             unimplemented,

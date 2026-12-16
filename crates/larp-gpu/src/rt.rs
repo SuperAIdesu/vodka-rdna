@@ -241,8 +241,65 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Default structure-memory budget on an AMD host (the Strix Halo / UMA
+/// target): 2 GiB. The long-session xmem failure grew live BLAS memory
+/// from 2.9 to 4.7 GB before the device was removed, while a normal scene
+/// used a few hundred MB. `LARP_RT_BUDGET_MB=0` or `off` disables the
+/// budget; a positive value overrides it (including on non-AMD hosts,
+/// whose default is unlimited).
+const DEFAULT_RT_BUDGET_MB: u64 = 2048;
+
+/// Parse `LARP_RT_BUDGET_MB` (`None`: unset; `0`/`off`: unlimited).
+fn parse_budget_mb(asked: Option<&str>, default_mb: u64) -> Result<u64, ()> {
+    match asked.map(str::trim) {
+        None | Some("") => Ok(default_mb),
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" => Ok(0),
+        Some(v) => v.parse::<u64>().map_err(|_| ()),
+    }
+}
+
+/// The host-structure memory budget in bytes (`0`: unlimited), from
+/// `LARP_RT_BUDGET_MB` or [`DEFAULT_RT_BUDGET_MB`] on AMD.
+fn budget_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let default_mb = if larp_shader::emit::host_is_amd() { DEFAULT_RT_BUDGET_MB } else { 0 };
+        let asked = std::env::var("LARP_RT_BUDGET_MB").ok();
+        let mb = match parse_budget_mb(asked.as_deref(), default_mb) {
+            Ok(mb) => mb,
+            Err(()) => {
+                tracing::warn!(value = ?asked, default_mb, "host ray tracing: invalid LARP_RT_BUDGET_MB, using the default");
+                default_mb
+            }
+        };
+        if mb == 0 {
+            tracing::info!("host ray tracing: structure memory budget is unlimited (LARP_RT_BUDGET_MB=0/off)");
+        } else {
+            tracing::info!(mb, "host ray tracing: structure memory budget {mb} MB (LARP_RT_BUDGET_MB)");
+        }
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// Frames an unreferenced structure must be idle before the budget may evict
+/// it (`LARP_RT_EVICT_IDLE_FRAMES`, default 120).
+fn evict_idle_frames() -> u64 {
+    static IDLE: OnceLock<u64> = OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let asked = std::env::var("LARP_RT_EVICT_IDLE_FRAMES").ok().and_then(|v| v.trim().parse().ok());
+        asked.unwrap_or(120)
+    })
+}
+
+/// Whether a structure is eligible for budget eviction: idle for
+/// `idle_frames` and not protected (a top level still shown by a heap slot,
+/// or a bottom level named by a live top level's instance descriptions).
+fn evictable(now: u64, last_use: u64, idle_frames: u64, top: bool, referenced: bool, shown: bool) -> bool {
+    now.saturating_sub(last_use) >= idle_frames && if top { !shown } else { !referenced }
+}
+
 /// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
-/// `LARP_RT_HOLD_FRAMES` frames (60 on an AMD host, else 0) from the first one that traces,
+/// `LARP_RT_HOLD_FRAMES` frames (30 on an AMD host, else 0) from the first one that traces,
 /// and again from the first after [`HOLD_GAP`] frames with none (a loading screen).
 ///
 /// port-gellhorn (gellhorn-050 387dc775, RESEARCH.md section 13): on an RX 7600 the device
@@ -250,12 +307,13 @@ fn ready() -> Option<&'static Ready> {
 /// every program tracing an empty top level or nothing built as well, so dropping dispatches
 /// over unbuilt structures ([`drop_unbuilt`]) does not cover it: it is the first tracing
 /// frames meeting the world's loading, not what is traced. Held back, 8 of 8 boots kept the
-/// device, and the lighting was the same once they ran.
+/// device, and the lighting was the same once they ran. On the unified-memory Strix target
+/// the default is halved to 30 frames; an explicit `LARP_RT_HOLD_FRAMES` always wins.
 fn held() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
         let asked = std::env::var("LARP_RT_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok());
-        let n = asked.unwrap_or(if larp_shader::emit::host_is_amd() { 60 } else { 0 });
+        let n = asked.unwrap_or(if larp_shader::emit::host_is_amd() { 30 } else { 0 });
         if n > 0 {
             tracing::info!(
                 frames = n,
@@ -774,9 +832,17 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Structure-memory policy (`evict_over_budget`): structures evicted for the budget and
+/// the bytes they accounted for; bytes of structures recorded (built, copied or updated)
+/// and bytes ended when the title frees their memory; instances masked because their
+/// bottom level is missing are counted by the instance pass's miss counter (a loss).
+const C_EVICTED: usize = 53;
+const C_EVICTED_BYTES: usize = 54;
+const C_BUILT_BYTES: usize = 55;
+const C_FREED_BYTES: usize = 56;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 57;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -915,6 +981,12 @@ struct Structure {
     geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
+    /// A top level: the title addresses of the bottom levels its instance descriptions named
+    /// at its last build, sorted and deduplicated. `None` for a bottom level or when the
+    /// description could not be read completely (then no bottom level is evicted for safety).
+    refs: Option<Arc<Vec<u64>>>,
+    /// Frame number of the last build, copy or bind; the budget only evicts older records.
+    last_use: AtomicU64,
     /// Previous top-level `holds` kept alive while an in-place rebuild is recorded
     /// but has not finished on the GPU yet, cleared by [`SwapShown::drop`].
     prev_holds: Option<Arc<Holds>>,
@@ -940,6 +1012,12 @@ struct Structure {
 }
 
 impl Structure {
+    /// Bytes this structure accounts against the budget: its host size, or its
+    /// aligned lease range for a prebuilt structure.
+    fn bytes(&self) -> u64 {
+        self.lease.as_ref().map_or(self.size, |l| l.len)
+    }
+
     /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
     /// CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
@@ -1057,13 +1135,23 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// Monotonic counter for [`Structure::build_gen`].
 static BUILD_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Live bytes of the structures in [`MAP`], for the budget (updated under [`MAP`]'s lock).
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Maps `s` at `at`, returning any previous structure replaced so the caller
 /// can keep it alive until its command list finishes on the GPU.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
+    let bytes = s.bytes();
+    s.last_use.store(crate::frame::current(), Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
+    LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    C[C_BUILT_BYTES].fetch_add(bytes, Ordering::Relaxed);
+    if let Some(old) = &old {
+        LIVE_BYTES.fetch_sub(old.bytes(), Ordering::Relaxed);
+    }
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
@@ -1073,10 +1161,106 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
+    if let Some(old) = &old {
+        LIVE_BYTES.fetch_sub(old.bytes(), Ordering::Relaxed);
+    }
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
     old
+}
+
+/// Enforce the structure-memory budget (`LARP_RT_BUDGET_MB`): when live
+/// structures exceed it, evict idle unreferenced bottom levels (not named by
+/// any live top level's last build) and idle top levels (not shown by a heap
+/// slot), oldest first, down to a 90% low watermark. Removing a record never
+/// frees memory still held by an in-flight list, top-level `Holds`, or heap
+/// slot: those keep their resource/span/lease `Arc`s alive. A later top-level
+/// build rebuilds its instance table without the evicted bottom level, so an
+/// instance naming it is masked (address 0, mask 0) and the instance pass's
+/// miss counter counts the loss. An evicted structure the title builds or
+/// updates again is simply recorded (and built in full if it was an update).
+fn evict_over_budget() {
+    let budget = budget_bytes();
+    if budget == 0 {
+        return;
+    }
+    let mut live = LIVE_BYTES.load(Ordering::Relaxed);
+    if live <= budget {
+        return;
+    }
+    let target = budget - budget / 10;
+    let now = crate::frame::current();
+    let idle = evict_idle_frames();
+    // (a top level still named by a view-heap slot's descriptor must stay
+    // mapped until the title writes the slot again)
+    let shown_tops: BTreeSet<u64> = heap_slots().as_ref().map_or_else(BTreeSet::new, |s| {
+        s.by_handle.values().filter(|(_, shown)| shown.is_some()).map(|(title, _)| *title).collect()
+    });
+    let mut removed: Vec<(u64, Structure, bool)> = Vec::new();
+    {
+        let mut guard = map();
+        let Some(m) = guard.as_mut() else { return };
+        live = LIVE_BYTES.load(Ordering::Relaxed);
+        if live <= budget {
+            return;
+        }
+        let mut referenced: BTreeSet<u64> = BTreeSet::new();
+        let mut refs_unknown = false;
+        for s in m.values().filter(|s| s.top) {
+            match &s.refs {
+                Some(r) => referenced.extend(r.iter().copied()),
+                None => refs_unknown = true,
+            }
+        }
+        let mut candidates: Vec<(u64, u64)> = Vec::new();
+        for (&at, s) in m.iter() {
+            let top = s.top;
+            let shown = top && shown_tops.contains(&at);
+            let is_referenced = !top && referenced.contains(&at);
+            if (refs_unknown && !top) || !evictable(now, s.last_use.load(Ordering::Relaxed), idle, top, is_referenced, shown) {
+                continue;
+            }
+            candidates.push((s.last_use.load(Ordering::Relaxed), at));
+        }
+        candidates.sort_unstable();
+        for (_, at) in candidates {
+            if live <= target {
+                break;
+            }
+            if let Some(s) = gone(m, at) {
+                live = LIVE_BYTES.load(Ordering::Relaxed);
+                let top = s.top;
+                removed.push((at, s, top));
+            }
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    let evicted = removed.len() as u64;
+    let mut evicted_bytes = 0u64;
+    for (at, s, top) in &removed {
+        evicted_bytes = evicted_bytes.saturating_add(s.bytes());
+        if *top {
+            arrays_end(*at, 1);
+        }
+    }
+    // (diagnostics' records and a top level's heap slot, if any, end here
+    // with the record; no lock of this module is held)
+    for (at, s, _) in removed {
+        ended(at, Some(s));
+    }
+    C[C_EVICTED].fetch_add(evicted, Ordering::Relaxed);
+    C[C_EVICTED_BYTES].fetch_add(evicted_bytes, Ordering::Relaxed);
+    tracing::debug!(
+        budget_mb = budget >> 20,
+        live_mb = LIVE_BYTES.load(Ordering::Relaxed) >> 20,
+        evicted,
+        evicted_mb = evicted_bytes >> 20,
+        idle_frames = idle,
+        "host ray tracing: structure budget exceeded; evicted idle unreferenced structures"
+    );
 }
 
 /// Byte layout of the packed GPU buffer holding a [`Live`] snapshot's `(table, offsets)`
@@ -1395,6 +1579,9 @@ fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
 fn end_at(at: u64) {
     let gone = map().as_mut().and_then(|m| gone(m, at));
     C[if gone.is_some() { C_FREED } else { C_FREED_OTHER }].fetch_add(1, Ordering::Relaxed);
+    if let Some(s) = &gone {
+        C[C_FREED_BYTES].fetch_add(s.bytes(), Ordering::Relaxed);
+    }
     ended(at, gone);
 }
 
@@ -1438,6 +1625,7 @@ pub(crate) fn released(at: usize, len: usize) {
     };
     for (name, s) in ended_here {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
+        C[C_FREED_BYTES].fetch_add(s.bytes(), Ordering::Relaxed);
         if s.lease.is_none() {
             C[C_ENDED_UNLEASED].fetch_add(1, Ordering::Relaxed);
         }
@@ -1485,6 +1673,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
+        s.last_use.store(crate::frame::current(), Ordering::Relaxed);
         list.keep(&s.resource);
         keep_span(list, &s.span);
         keep_span(list, &s.prev_span);
@@ -1516,7 +1705,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     // world frames after a driver cache rebuild, device removed 0x887A0006. A view of an
     // address outside that memory still gets the empty one. `LARP_DROP_UNBUILT_RT=0` binds the
     // empty one as before.
-    if drop_unbuilt()
+    // With `LARP_RT=off` nothing is built into the title's structure memory on
+    // purpose: bind the empty top level (the documented empty-TLAS mode) rather
+    // than treating every such view as an unbuilt structure to drop.
+    if !off()
+        && drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
         count(hash, P_DROPPED);
@@ -1873,6 +2066,7 @@ pub(crate) fn freed(at: u64) -> bool {
             })
         };
         for (name, s) in ended_here {
+            C[C_FREED_BYTES].fetch_add(s.bytes(), Ordering::Relaxed);
             ended(name, Some(s));
         }
         arrays_end(at, block.len);
@@ -2294,6 +2488,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if let Some(m) = map_read().as_ref() {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
+                s.last_use.store(crate::frame::current(), Ordering::Relaxed);
                 list.keep(&s.resource);
                 keep_span(list, &s.span);
                 keep_span(list, &s.prev_span);
@@ -2441,6 +2636,10 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level: bottom-level title addresses named by the instance descriptions
+    /// at the call, sorted and deduplicated; `None` when they could not be read
+    /// completely (then no bottom level is eviction-protected by this top level).
+    refs: Option<Vec<u64>>,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -2488,6 +2687,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready else { return };
     larp_tracy::message!("rt built: {count} descriptions");
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    // Before this call's builds and top-level instance tables, so a top level
+    // built here no longer holds evicted bottom levels and the live table omits
+    // them (their instances are masked and counted as misses).
+    evict_over_budget();
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
@@ -2672,6 +2875,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     }
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    evict_over_budget();
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -2733,6 +2937,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
+        from.last_use.store(crate::frame::current(), Ordering::Relaxed);
         let compact = (mode == COMPACT)
             .then(|| {
                 if !from.compactable {
@@ -2792,6 +2997,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let refs = from.refs.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -2888,6 +3094,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 build_flags,
                 geom_sig,
                 holds,
+                refs,
+                last_use: AtomicU64::new(crate::frame::current()),
                 prev_holds: None,
                 prev_span: None,
                 build_gen: BUILD_GEN.fetch_add(1, Ordering::Relaxed),
@@ -2942,6 +3150,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        refs: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
@@ -2954,6 +3163,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         sources: Vec::new(),
     };
     if count == 0 {
+        if top {
+            job.refs = Some(Vec::new());
+        }
         return Some(job);
     }
     if top {
@@ -2967,15 +3179,33 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
-        #[cfg(feature = "diagnostics")]
-        {
-            let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
-            // SAFETY: plain data of that many bytes.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
-            // Title memory holds the descriptions as the CPU wrote them, which is
-            // what the build reads, also when the ring member is a buffer the GPU
-            // owns (its shader writes come after the build): not a stale read.
-            if crate::host::read_title(at as *const u8, bytes) {
+        // Read the instance descriptions once: for the report (diagnostics) and,
+        // always, for the bottom-level title addresses the budget's eviction
+        // policy must keep alive. A description too long or unreadable leaves
+        // `refs` unknown, which conservatively protects every bottom level.
+        let complete = count <= (1 << 16);
+        let n = count.min(1 << 16) as usize;
+        let mut d = vec![[0u32; 16]; n];
+        // SAFETY: plain data of that many bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
+        // Title memory holds the descriptions as the CPU wrote them, which is
+        // what the build reads, also when the ring member is a buffer the GPU
+        // owns (its shader writes come after the build): not a stale read.
+        if crate::host::read_title(at as *const u8, bytes) {
+            let mut refs = Vec::new();
+            for desc in &d {
+                let bottom = u64::from(desc[14]) | u64::from(desc[15]) << 32;
+                if bottom != 0 {
+                    refs.push(bottom);
+                }
+            }
+            refs.sort_unstable();
+            refs.dedup();
+            if complete {
+                job.refs = Some(refs);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
                 job.described = d;
             }
         }
@@ -3212,6 +3442,36 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
 /// refused as unflagged and, made as a full-size copy, larger than its range (#66).
 fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
     flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+}
+
+#[cfg(test)]
+mod rt_budget_tests {
+    use super::{evictable, parse_budget_mb};
+
+    #[test]
+    fn budget_env_parses_and_explicit_off_or_value_overrides_default() {
+        assert_eq!(parse_budget_mb(None, 2048), Ok(2048));
+        assert_eq!(parse_budget_mb(Some(""), 2048), Ok(2048));
+        assert_eq!(parse_budget_mb(Some(" 1024 "), 2048), Ok(1024));
+        assert_eq!(parse_budget_mb(Some("0"), 2048), Ok(0));
+        assert_eq!(parse_budget_mb(Some("off"), 2048), Ok(0));
+        assert_eq!(parse_budget_mb(Some("OFF"), 0), Ok(0));
+        assert!(parse_budget_mb(Some("nope"), 2048).is_err());
+    }
+
+    #[test]
+    fn eviction_requires_idle_age_and_no_live_reference() {
+        // A structure used this frame is never evicted.
+        assert!(!evictable(100, 100, 120, false, false, false));
+        // An idle bottom level is evictable only if no live top level names it.
+        assert!(evictable(300, 100, 120, false, false, false));
+        assert!(!evictable(300, 100, 120, false, true, false));
+        // An idle top level is evictable only if no heap slot still shows it.
+        assert!(evictable(300, 100, 120, true, false, false));
+        assert!(!evictable(300, 100, 120, true, false, true));
+        // Frame counter reset/stall does not underflow or evict immediately.
+        assert!(!evictable(5, 100, 120, false, false, false));
+    }
 }
 
 #[cfg(test)]
@@ -4041,6 +4301,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     build_flags: flags & !0x20,
                     geom_sig,
                     holds,
+                    refs: job.refs.clone().map(Arc::new),
+                    last_use: AtomicU64::new(crate::frame::current()),
                     prev_holds,
                     prev_span,
                     build_gen,
@@ -4990,7 +5252,9 @@ cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
+// The miss counter is a structured buffer of dwords: Wine's shader compilers
+// take InterlockedAdd on RWStructuredBuffer<uint>, not on RWByteAddressBuffer.
+RWStructuredBuffer<uint> misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
@@ -5028,7 +5292,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            InterlockedAdd(misses[0], 1u, was);
         }
     }
     outb.Store4(64u * i, d0);
@@ -5917,6 +6181,25 @@ pub(crate) fn report(frames: f64) {
         lp(L_UNREADABLE),
         lp(L_TAKEN),
     );
+    {
+        let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        let live_bytes = LIVE_BYTES.load(Ordering::Relaxed);
+        let budget = budget_bytes();
+        let live_structures = map_read().as_ref().map_or(0, |m| m.len());
+        tracing::debug!(
+            "  host ray tracing, structure memory budget: live {live_structures} structures, {:.1} MB (budget: {}); \
+             per frame: built bytes {:.1} MB, freed bytes {:.1} MB, evicted {:.2} structures ({:.1} MB); instances \
+             masked as missing (loss, includes evicted bottom levels) {:.2}; evict idle frames {}",
+            mb(live_bytes),
+            if budget == 0 { "off".to_owned() } else { format!("{:.1} MB", mb(budget)) },
+            mb(c[C_BUILT_BYTES]),
+            mb(c[C_FREED_BYTES]),
+            per(C_EVICTED),
+            mb(c[C_EVICTED_BYTES]),
+            f64::from(misses) / frames,
+            evict_idle_frames(),
+        );
+    }
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;

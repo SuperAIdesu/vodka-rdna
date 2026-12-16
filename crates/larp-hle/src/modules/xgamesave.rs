@@ -188,7 +188,9 @@ fn version_number(name: &str) -> Option<u64> {
 
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
-fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+/// When `wanted` is given, a version whose manifest names another container
+/// is skipped before any older version is pruned.
+fn current(dir: &Path, wanted: Option<&str>) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
@@ -225,6 +227,9 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             }
         })?;
         if !complete { continue; }
+        // Another container's name can share this folder: its manifest
+        // is not this container's, and must not prune the good version.
+        if wanted.is_some_and(|wanted| wanted != name.as_str()) { continue; }
         for old in &committed[i + 1..] {
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
@@ -238,8 +243,8 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
 /// The version of container `name` in `dir`; none for a missing container
 /// or another name that hashes alike.
 fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
-    match current(dir) {
-        Ok(v) => Ok(v.filter(|v| v.name == name)),
+    match current(dir, Some(name)) {
+        Ok(v) => Ok(v),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -297,7 +302,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
+            if let Ok(Some(v)) = current(&path, None) {
                 out.push((v.name, path));
             }
         } else if let Some(name) = decode(&file)
@@ -446,7 +451,7 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
-        let current = match current(&self.dir) {
+        let current = match current(&self.dir, Some(&self.name)) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return io_error(&self.dir, &e),
@@ -525,6 +530,53 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_mismatched_slot_does_not_prune_a_lower_valid_version() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "larp-slot-guard-{}-{unique}",
+        std::process::id()
+    ));
+    let dir = container_dir(&root, "Slot");
+    commit(
+        &dir,
+        1,
+        "Slot",
+        "",
+        &[("checkpoint", Source::Data(b"last good"))],
+    )
+    .unwrap();
+    commit(
+        &dir,
+        2,
+        "Slot",
+        "",
+        &[("checkpoint", Source::Data(b"newer good"))],
+    )
+    .unwrap();
+    // Asking for another slot must not take v2 and prune v1.
+    assert!(current_named(&dir, "other").unwrap().is_none());
+    assert!(dir.join("v1/manifest").is_file());
+    assert!(dir.join("v2/manifest").is_file());
+    assert_eq!(
+        read(
+            &Container {
+                dir: dir.clone(),
+                name: "Slot".into()
+            },
+            None
+        )
+        .unwrap()[0]
+            .1,
+        b"newer good"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

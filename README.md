@@ -253,6 +253,14 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
+After the shader cache has recorded the title's pipeline creations (`prepare-shaders` stores their containers from the game files), make their host pipelines ahead of a run with:
+
+```powershell
+.\vodka.exe warm
+```
+
+`warm` reads the recorded creation list and pipeline blob cache under `LARP_CACHE_DIR`, builds each recorded pipeline in a child process with a timeout (a driver compiler crash or hang costs one pipeline and is listed in `warm-bad.txt`), resumes from `warm-done.txt`/the warm manifest, and can prioritize pipelines drawn in earlier runs with `--used`. Add `--limit N`, `--jobs N`, or `--again` as needed.
+
 ## Diagnosing long frames
 
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.

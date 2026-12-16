@@ -872,7 +872,7 @@ mod tests {
         let req = Request {
             options: BCPACK,
             destination: std::ptr::null_mut(),
-            _page_offset: 0,
+            page_offset: 0,
             destination_size: len,
             source: std::ptr::null(),
             offset,

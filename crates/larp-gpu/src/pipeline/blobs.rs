@@ -1225,6 +1225,25 @@ pub(crate) fn end() {
     say("the end");
 }
 
+/// At the end of an offline warm worker: waits for every queued blob to be
+/// written before the process exits (a worker's whole purpose is the files
+/// on disk), then says the counts.
+pub(crate) fn end_warm() {
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = done
+        .wait_timeout_while(held, Duration::from_secs(120), |_| {
+            COUNTS.queue.load(Acquire) > 0
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    let queued = COUNTS.queue.load(Acquire);
+    drop(waited);
+    if queued > 0 {
+        tracing::warn!(queued, "pipeline blobs: warm worker still had blobs queued after waiting 120 s");
+    }
+    say("the warm");
+}
+
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {

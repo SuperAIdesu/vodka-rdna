@@ -32,7 +32,7 @@
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
 //! warns of an entry whose name differs. Any other value warns and is on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
@@ -261,6 +261,34 @@ pub(crate) fn load() {
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+}
+
+/// Whether a manifest of this build is loaded (so keys it names can be
+/// passed over), with `LARP_WARM_MANIFEST` off or no cache folder making
+/// this false.
+pub(crate) fn loaded() -> bool {
+    MANIFEST.get().is_some()
+}
+
+/// Keys of the title's pipelines whose blob the loaded manifest names and
+/// whose file is on disk. Empty without a loaded manifest.
+pub(crate) fn on_disk_keys() -> HashSet<String> {
+    let Some(loaded) = MANIFEST.get() else { return HashSet::new() };
+    let state = state(loaded);
+    state
+        .entries
+        .iter()
+        .filter(|(_, name)| super::blobs::on_disk(&to_hex(name)))
+        .map(|(key, _)| to_hex(key))
+        .collect()
+}
+
+/// This build's manifest identity as 32 hex digits, for `warm`'s done and
+/// refused lists; `None` if the executable cannot be read.
+pub(crate) fn identity_hex() -> Option<String> {
+    let dir = super::blobs::entries_dir()?;
+    let identity = identity_now(dir)?;
+    Some(identity.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.

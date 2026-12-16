@@ -203,7 +203,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
 fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let physical = crate::host::unified_budget();
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_category_target(asked, process, physical);
     if asked == 0 {

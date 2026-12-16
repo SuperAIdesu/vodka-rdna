@@ -190,7 +190,7 @@ pub fn apply_to_launch(tier: Tier, launch: &mut LaunchOptions) {
     launch.console = tier.console().to_owned();
     launch.resolution = tier.resolution().to_owned();
     launch.rt = "hardware".to_owned();
-    launch.async_compute = true;
+    launch.async_compute = false;
     launch.allow_tearing = true;
     launch.vsync = false;
     launch.subrender_workers = 8;

@@ -206,6 +206,23 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     }
 }
 
+/// `LARP_STAND_EARLY` (on; `0` turns it off), from Valhalla-xmem
+/// (`VICTORY_STAND_EARLY`, commits 6f5fc52 / a7bcd4e): when a view record
+/// is written over a slot showing a compatible texture view and the new
+/// view's host descriptor cannot be made yet (its texture has no host copy,
+/// or its making fails), the slot keeps showing the old view instead of
+/// null/neutral until the new one is made. The stand-in is made directly in
+/// our descriptor heap by `HostHeap::stand_in` (never copied from the
+/// title's shader-visible descriptor heap).
+pub(crate) fn stand_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_STAND_EARLY");
+        tracing::info!(on, "view slots keep a stand-in of the old view while the new one waits (LARP_STAND_EARLY)");
+        on
+    })
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {

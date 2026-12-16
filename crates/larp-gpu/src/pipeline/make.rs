@@ -371,6 +371,22 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
+    /// Waits for memory admission before handing a program to the host
+    /// driver's compiler. Under unified memory a driver compile takes
+    /// gigabytes from the same pool as the title; `compilemem` learns the
+    /// cost and puts the compile off when the remaining free memory would
+    /// drop under the floor. A claimed pipeline cannot be requeued cheaply
+    /// here, so this thread waits until admission opens (other workers
+    /// continue).
+    fn compile_permit(key: &str) -> crate::compilemem::Permit {
+        loop {
+            if let Some(permit) = crate::compilemem::begin(key) {
+                return permit;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     fn make(&self) {
         if self.made.get().is_some() {
             return;
@@ -381,8 +397,12 @@ impl Pending {
                 tracing::info!(pipeline = %self.key, "pipeline: left out, its shader crashes AMD's compiler (LARP_AMD_GLASS_PREPASS=1 makes it)");
                 None
             }
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => {
+                let _permit = Self::compile_permit(&self.key);
+                HostPipeline::new(&self.shaders, self.graphics.as_deref(), false)
+            }
             Some(base) => {
+                let _permit = Self::compile_permit(&self.key);
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
@@ -1945,12 +1965,25 @@ impl Drop for Traced<'_> {
     }
 }
 
+/// Whether the breakable-glass alpha prepass is left out on this AMD host: explicit
+/// `LARP_AMD_GLASS_PREPASS` wins; unset leaves it out only on AMD's Windows driver
+/// (`amdxc64`) and only on cards not known to compile it. Under Wine (RADV) there is no
+/// `amdxc64` to crash, and Strix Halo (`0x1586`) is an RDNA 3.5 APU, not an unknown card.
+fn glass_prepass_left_out(amd: bool, wine: bool, glass_safe: bool, asked: Option<bool>) -> bool {
+    if !amd {
+        return false;
+    }
+    !asked.unwrap_or(wine || glass_safe)
+}
+
 /// Whether the program `hash` (a [`Shader`]'s, its first 16 hex digits) is the breakable-glass
 /// alpha prepass on an AMD card that leaves it out: `amdxc64` crashes compiling it on RX 9000
 /// (from larpcity/larp) and on RDNA 2 / RX 6000 (issues #41, #47), so it is left out there and
 /// on AMD cards not known to compile it.
-/// RX 7000 / RDNA 3 cards ([`GLASS_SAFE`]) make it: an RX 7900 XTX compiled and ran it,
-/// and without it car glass drew black or flickered (issues #23, #24, #25).
+/// RX 7000 / RDNA 3 cards ([`GLASS_SAFE`]) and Strix Halo (`0x1586`) make it: an RX 7900 XTX
+/// compiled and ran it, and without it car glass drew black or flickered (issues #23, #24,
+/// #25). Under Wine (vkd3d-proton on RADV) there is no `amdxc64` to crash, so it is made by
+/// default there too.
 /// `LARP_AMD_GLASS_PREPASS=1` makes it on every card, `=0` leaves it out on every AMD card.
 /// Also what an offline warm leaves out.
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
@@ -1963,22 +1996,28 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
         Some("0") => Some(false),
         _ => None,
     });
-    !asked.unwrap_or_else(|| GLASS_SAFE.load(std::sync::atomic::Ordering::Relaxed))
+    glass_prepass_left_out(
+        true,
+        larp_shader::emit::host_is_wine(),
+        GLASS_SAFE.load(std::sync::atomic::Ordering::Relaxed),
+        asked,
+    )
 }
 
 /// The host is an RX 7000 / RDNA 3 card (set from its device id at device creation,
 /// [`set_glass_safe_device`]), whose compiler makes the glass prepass.
 static GLASS_SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Records whether the AMD host's `device` id is an RDNA 3 discrete card
-/// (`0x7440`-`0x74FF` plus RX 7600M XT `0x73F0`: Navi 31-33). RDNA 2 (`0x73A0`-`0x743F`)
-/// faults in `amdxc64` on `cad3ecfdcdcf2a7d` (#41, #47).
+/// Records whether the AMD host's `device` id is a card known to compile the glass prepass:
+/// an RDNA 3 discrete card (`0x7440`-`0x74FF` plus RX 7600M XT `0x73F0`: Navi 31-33) or the
+/// RDNA 3.5 Strix Halo APU (`0x1586`). RDNA 2 (`0x73A0`-`0x743F`) faults in `amdxc64` on
+/// `cad3ecfdcdcf2a7d` (#41, #47).
 pub fn set_glass_safe_device(device: u32) {
     GLASS_SAFE.store(glass_safe_device(device), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    device == 0x73F0 || matches!(device, 0x7440..=0x74FF)
+    device == 0x1586 || device == 0x73F0 || matches!(device, 0x7440..=0x74FF)
 }
 
 /// Whether one of `shaders` is left out on an AMD card ([`left_out_on_amd`]).
@@ -2509,11 +2548,27 @@ mod tests {
         assert!(glass_safe_device(0x747E)); // RX 7800 XT (Navi 32)
         assert!(glass_safe_device(0x7480)); // RX 7600 (Navi 33)
         assert!(glass_safe_device(0x73F0)); // RX 7600M XT (Navi 33)
+        assert!(glass_safe_device(0x1586)); // Strix Halo (RDNA 3.5 APU)
         assert!(!glass_safe_device(0x73BF)); // RX 6800/6900 XT (Navi 21, #47)
         assert!(!glass_safe_device(0x73DF)); // RX 6700 XT (Navi 22, #41)
         assert!(!glass_safe_device(0x743F)); // RX 6500 XT (Navi 24)
         assert!(!glass_safe_device(0x7550)); // RX 9070 XT (RDNA 4)
         assert!(!glass_safe_device(0x7590)); // RX 9060 XT (RDNA 4)
+    }
+
+    #[test]
+    fn glass_prepass_left_out_is_windows_only_and_honours_override() {
+        use super::glass_prepass_left_out;
+        // Native Windows AMD: unknown cards are left out, known-safe ones are made.
+        assert!(glass_prepass_left_out(true, false, false, None));
+        assert!(!glass_prepass_left_out(true, false, true, None));
+        // Under Wine (RADV), amdxc64 is absent: made by default even on an unknown card.
+        assert!(!glass_prepass_left_out(true, true, false, None));
+        // Non-AMD hosts never leave it out.
+        assert!(!glass_prepass_left_out(false, false, false, None));
+        // Explicit overrides win everywhere.
+        assert!(!glass_prepass_left_out(true, false, false, Some(true)));
+        assert!(glass_prepass_left_out(true, true, true, Some(false)));
     }
 
     #[test]

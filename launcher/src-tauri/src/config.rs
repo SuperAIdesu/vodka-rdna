@@ -159,7 +159,7 @@ impl Default for LaunchOptions {
             ultrawide: false,
             allow_tearing: true,
             vsync: false,
-            async_compute: true,
+            async_compute: false,
             weather_fix: false,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),

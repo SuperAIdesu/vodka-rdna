@@ -109,11 +109,12 @@ const KINDS: usize = 5;
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
-/// The heap size for a card of `dedicated` bytes of its own memory (0:
-/// unknown).
+/// The heap size for a host with `unified` bytes of unified memory (0:
+/// unknown). On Strix Halo the DXGI local budget moves with demand, so the
+/// small-card choice keys on the host's fixed memory budget instead.
 /// (LarpCity PR #5691.)
-fn heap_size_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+fn heap_size_for(unified: u64) -> u64 {
+    if unified != 0 && unified < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
@@ -124,8 +125,13 @@ fn heap_size() -> u64 {
         return size;
     }
     // Before the host is made the default, not kept: each heap keeps its own size.
-    let Some(host) = crate::host::host() else { return HEAP };
-    *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
+    // Keyed on unified host memory: the local DXGI budget can start small and
+    // grow with the title's allocations, which once locked Strix Halo into the
+    // small-card heap path for the whole run.
+    if crate::host::host().is_none() {
+        return HEAP;
+    }
+    *SIZE.get_or_init(|| heap_size_for(crate::host::unified_budget()))
 }
 
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that

@@ -131,6 +131,48 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether both are shader views of one texture the title placed in memory:
+/// the same address and resource description, whatever part each shows.
+fn same_placed_texture(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
+            let same = |from: usize, to: usize| resource[from..to] == other[from..to];
+            resource[0] != 1
+                && resource[0] == other[0]
+                && same(2, 13)
+                && desc[10..12] == other_desc[10..12]
+        }
+        _ => false,
+    }
+}
+
+/// Whether an old view `old` can stand in for `new` in a slot until `new`'s
+/// host descriptor can be made ([`super::stand_early`]): both are texture
+/// views, neither is the registry's, and they name the same placed texture
+/// (or one of the same kind/size, or two views of one resource object).
+fn stand_in_keeps(old: &View, new: &View) -> bool {
+    if !is_texture_view(old) || !is_texture_view(new) || old.is_buffer() || new.is_buffer() {
+        return false;
+    }
+    if crate::texevents::takes(old) || crate::texevents::takes(new) {
+        return false;
+    }
+    if same_placed_texture(old, new) {
+        return true;
+    }
+    if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
+        if a[0] == 1 || b[0] == 1 || from[1] != to[1] {
+            return false;
+        }
+        if a[0] == b[0] && a[2..13] == b[2..13] {
+            return true;
+        }
+        let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
+        return from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0];
+    }
+    matches!((old, new), (View::Shader(a, _), View::Shader(b, _)) if a == b)
+}
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -1810,6 +1852,23 @@ impl HostHeap {
         }
     }
 
+    /// Makes slot `index` show `old` again as a stand-in while the new view
+    /// recorded at the slot waits ([`super::stand_early`]): the host view is
+    /// made directly in our descriptor heap from `old`'s description (never
+    /// copied from the title's shader-visible descriptor heap), keeping the
+    /// host resource it shows.
+    fn stand_in(&self, index: u32, old: &View) -> bool {
+        if self.sampler || !is_texture_view(old) {
+            return false;
+        }
+        let Some((kept, shift)) = make(old, self.cpu(index)) else {
+            return false;
+        };
+        self.set_shift(index, shift);
+        self.keep(index, kept);
+        true
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -2036,6 +2095,12 @@ impl HostHeap {
                 crate::texevents::record_as_made(handle);
             }
         } else {
+            // What the slot showed before this record, for
+            // `LARP_STAND_EARLY`'s stand-in.
+            let prev_made = made.get();
+            let prev_view = (prev_made != 0 && prev_made != REMADE_AWAY)
+                .then(|| view_at(prev_made as u32, (prev_made >> 32) as u32))
+                .flatten();
             // A record of `crate::texevents` whose texture's copy may not
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
@@ -2124,6 +2189,20 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let keep_old = !self.sampler
+                && by == By::Write
+                && super::stand_early()
+                && prev_view.as_ref().is_some_and(|old| stand_in_keeps(old, &view));
+            if later && keep_old {
+                // The new view waits for its texture's host copy: keep the
+                // old view showing meanwhile (remade in our heap, not copied
+                // from the title's heap). The slot is made again when the
+                // texture is (`make_waiting`) or a draw reads it.
+                if let Some(old) = &prev_view {
+                    let _ = self.stand_in(index, old);
+                }
+                return Some(view);
+            }
             let sampler_slot = self.sampler_made.get(index as usize);
             if let Some(slot) = sampler_slot {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2174,6 +2253,14 @@ impl HostHeap {
             } else {
                 make(&view, self.cpu(index))
             };
+            if kept.is_none() && keep_old && let Some(old) = &prev_view && self.stand_in(index, old) {
+                // The new view's host descriptor could not be made: show the
+                // old view meanwhile (`LARP_STAND_EARLY`), still as from the
+                // old record so the next making tries the new one.
+                made.set(prev_made);
+                self.made_ready[index as usize].store(prev_made, std::sync::atomic::Ordering::Release);
+                return Some(view);
+            }
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.cpu(index))
             } else {
@@ -2581,6 +2668,89 @@ pub(super) type Kept = Option<ID3D12Resource>;
 /// are not whole dwords. A view of no elements has no dwords (and is
 /// refused: left null, as the console's descriptor of no records reads
 /// nothing).
+fn um_mirror_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_UM_MIRROR_VIEWS").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
+        )
+    })
+}
+
+/// A raw/structured view of title memory made on the title's unified-memory
+/// mapping itself (`crate::um::mirror_at`), replacing the host-copy view
+/// when enabled (`LARP_UM_MIRROR_VIEWS=1`, off by default while the zero-copy
+/// view path is benched). Returns the mirror buffer, its raw view fields and
+/// the shift, or `None` to fall back to the host copy.
+fn um_mirror_buffer_view(
+    shadow: &crate::shadow::Shadow,
+    address: u64,
+    first: u64,
+    count: u32,
+    element: u32,
+    unordered: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(ID3D12Resource, u64, u32)> {
+    if !um_mirror_views() || !shadow.mirrored_from_title() || element == 0 || count == 0 {
+        return None;
+    }
+    let bytes = u64::from(count).checked_mul(u64::from(element))?;
+    let start = address.checked_add(first.checked_mul(u64::from(element))?)?;
+    let (buffer, offset) = crate::um::mirror_at(start, bytes)?;
+    let (mfirst, mdwords, shift) = raw_window(offset, 0, u32::try_from(bytes / 4).ok()?, 4)?;
+    // SAFETY: a live buffer.
+    let width = unsafe { buffer.GetDesc() }.Width;
+    if !buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, mfirst, mdwords, 0, true, width, unordered) {
+        return None;
+    }
+    let host = host()?;
+    if unordered {
+        let flags = unsafe { buffer.GetDesc() }.Flags;
+        if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            return None;
+        }
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: mfirst,
+                    NumElements: mdwords,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe {
+            host.device.CreateUnorderedAccessView(&buffer, None::<&ID3D12Resource>, Some(&desc), at);
+        }
+        crate::shows::wrote(at, Some(&buffer), "as a raw unordered buffer view");
+    } else {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: mfirst,
+                    NumElements: mdwords,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe {
+            host.device.CreateShaderResourceView(&buffer, Some(&desc), at);
+        }
+        crate::shows::wrote(at, Some(&buffer), "as a raw buffer view");
+    }
+    Some((buffer, mfirst as u64, shift))
+}
+
 fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64, u32, u32)> {
     if element == 0 {
         return None;
@@ -2986,6 +3156,21 @@ fn buffer_srv_on(
         () if desc.Format == DXGI_FORMAT_UNKNOWN => structured.StructureByteStride,
         () => 0,
     };
+    if element != 0
+        && structured.NumElements != 0
+        && let Some((buffer, offset_dwords, shift)) = um_mirror_buffer_view(
+            shadow,
+            address,
+            structured.FirstElement,
+            structured.NumElements,
+            element,
+            false,
+            at,
+        )
+    {
+        let _ = offset_dwords;
+        return Some((Some(buffer), shift));
+    }
     let window = raw_window(offset, structured.FirstElement, structured.NumElements, element);
     if let Some((first, count, _)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -3141,6 +3326,22 @@ fn buffer_uav(
         () if format == DXGI_FORMAT_UNKNOWN => buffer.StructureByteStride,
         () => 0,
     };
+    if untyped != 0
+        && buffer.NumElements != 0
+        && shadow.mirrored_from_title()
+        && um_mirror_views()
+        && let Some((mbuf, _, mshift)) = um_mirror_buffer_view(
+            &shadow,
+            address,
+            buffer.FirstElement,
+            buffer.NumElements,
+            untyped,
+            true,
+            at,
+        )
+    {
+        return Some((Some(mbuf), mshift, Some((shadow, address, len))));
+    }
     let window = raw_window(offset, buffer.FirstElement, buffer.NumElements, untyped);
     let shift = window.map_or(0, |w| w.2);
     if let Some((first, count, _)) = window {
@@ -4245,6 +4446,32 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stand_in_keeps_a_placed_texture_but_not_a_buffer() {
+        let words = [3, 0, 0, 0, 8, 0, 8, (1 << 16) | 1, 28, 1, 0, 0, 0, 0];
+        let desc = [28, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0x1000, 0, 0, 0, 0, 0];
+        let old = View::Placed(false, words, desc);
+        let mut new_desc = desc;
+        new_desc[10] = 0x1000;
+        let same = View::Placed(false, words, new_desc);
+        assert!(stand_in_keeps(&old, &same));
+        let mut moved_desc = desc;
+        moved_desc[10] = 0x2000;
+        let moved = View::Placed(false, words, moved_desc);
+        assert!(stand_in_keeps(&old, &moved));
+        let mut buffer_words = words;
+        buffer_words[0] = 1;
+        let buffer = View::Placed(false, buffer_words, desc);
+        assert!(!stand_in_keeps(&old, &buffer));
+        let mut other_desc = desc;
+        other_desc[10] = 0x2000;
+        let mut other_words = words;
+        other_words[4] = 16;
+        let other = View::Placed(false, other_words, other_desc);
+        // Another texture of another shape.
+        assert!(!stand_in_keeps(&old, &other));
+    }
 
     #[test]
     fn recycling_only_takes_resources_from_allocated_slots() {

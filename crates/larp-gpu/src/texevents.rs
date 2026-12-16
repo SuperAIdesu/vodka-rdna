@@ -3849,6 +3849,13 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     uploaded
 }
 
+/// Whether an upload from title memory leaves out subresource `sub`: one a
+/// submitted list copied or resolved into, when only part of the texture is
+/// host-written (`gpu`; `LARP_KEEP_GPU_WRITTEN`, [`crate::texture::GpuWritten`]).
+fn subresource_kept_out(sub: u32, gpu: Option<&crate::texture::GpuWritten>) -> bool {
+    gpu.is_some_and(|g| g.submitted_of(sub, 1) != 0)
+}
+
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none.
 fn feed_made(
@@ -3867,7 +3874,13 @@ fn feed_made(
             unmade.push(t.resource);
             continue;
         };
-        if !counts.host_wrote && crate::texture::host_wrote(t.resource as usize)
+        let wrote = crate::texture::host_wrote(t.resource as usize);
+        // A texture the host GPU wrote is still left out whole, as before:
+        // once any copy was recorded (`host_wrote`), unless the bookkeeping
+        // tells apart the subresources copied into, in which case only
+        // those whose lists were submitted are left out below.
+        let gpu_partial = crate::texture::keep_gpu_written() && wrote && host.gpu_written.partial();
+        if (!counts.host_wrote && wrote && !gpu_partial)
             || t.placed && !crate::resource::evented(t.resource)
         {
             add(counts.left + kind, 1);
@@ -3918,6 +3931,17 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
+        // Every subresource this event would upload was written by a
+        // submitted list: nothing of the event goes up.
+        if gpu_partial
+            && footprints
+                .subresources
+                .iter()
+                .all(|&sub| host.gpu_written.submitted_of(sub, 1) != 0)
+        {
+            add(counts.left + kind, 1);
+            continue;
+        }
         jobs.push((t.resource, kind, host, layout, footprints, runs));
     }
     if jobs.is_empty() {
@@ -3933,6 +3957,8 @@ fn feed_made(
             hash = Some(hash_runs(tiled, &runs));
         }
         for (resource, kind, host, layout, f, _) in jobs {
+            let gpu_partial =
+                crate::texture::keep_gpu_written() && crate::texture::host_wrote(resource as usize) && host.gpu_written.partial();
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -3946,16 +3972,22 @@ fn feed_made(
                 }
                 continue;
             }
-            let copies = f
+            let gpu = gpu_partial.then_some(&host.gpu_written);
+            let copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> = f
                 .parts
                 .iter()
                 .zip(&f.subresources)
+                .filter(|&(_, &sub)| !subresource_kept_out(sub, gpu))
                 .map(|(p, &sub)| {
                     let mut footprint = p.footprint;
                     footprint.Offset += offset;
                     (sub, footprint)
                 })
                 .collect();
+            if copies.is_empty() {
+                add(counts.left + kind, 1);
+                continue;
+            }
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
@@ -5647,5 +5679,50 @@ mod arena_tests {
             seen[super::texevent_shard_for(0x1000_0000 + i * 0x1_0000, 4)] = true;
         }
         assert_eq!(seen, [true; 4]);
+    }
+}
+
+#[cfg(test)]
+mod gpu_written_upload_tests {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::subresource_kept_out;
+    use crate::texture::GpuWritten;
+
+    fn texture(levels: u16) -> GpuWritten {
+        GpuWritten::of(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        })
+    }
+
+    #[test]
+    fn a_partial_host_write_spares_only_the_submitted_levels() {
+        let w = texture(2);
+        w.record(Some(1));
+        // Recorded but not submitted yet: the upload still brings it (the
+        // later list's copy runs after the upload).
+        assert!(w.partial());
+        assert!(!subresource_kept_out(1, Some(&w)));
+        w.submit(w.record(Some(1)));
+        // Submitted: left out; the other level is still uploaded.
+        assert!(subresource_kept_out(1, Some(&w)));
+        assert!(!subresource_kept_out(0, Some(&w)));
+        // Whole texture: skipped whole by `whole()`, not per subresource.
+        w.record(Some(0));
+        assert!(w.whole());
+        assert!(!w.partial());
     }
 }

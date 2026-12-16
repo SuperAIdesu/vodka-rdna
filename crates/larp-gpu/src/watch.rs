@@ -1251,6 +1251,12 @@ struct Guards {
     alias: BTreeMap<usize, BTreeSet<usize>>,
     /// Guarded block → its alias blocks (the reverse of `alias`).
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
+    /// Blocks (first, past the last) the kernel writes now
+    /// ([`kernel_writing`]) and blocks the runtime has unmapped in a change
+    /// not yet done ([`title_memory_unmapping`]). Left open by guards, which
+    /// report them written.
+    kernel: Vec<(usize, usize)>,
+    changing: Vec<(usize, usize)>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
     views: BTreeSet<usize>,
@@ -1371,6 +1377,8 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     remap_epoch: 0,
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
+    kernel: Vec::new(),
+    changing: Vec::new(),
     views: BTreeSet::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
@@ -1380,10 +1388,10 @@ const BITS_WORDS: usize = 1 << 10;
 const BITS_PIECES: usize = 1 << 15;
 type BitsPiece = [AtomicU64; BITS_WORDS];
 
-struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; BITS_PIECES]);
+pub(crate) struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; BITS_PIECES]);
 
 impl Bits {
-    const fn new() -> Bits {
+    pub(crate) const fn new() -> Bits {
         Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; BITS_PIECES])
     }
 
@@ -1400,7 +1408,7 @@ impl Bits {
         Some(unsafe { &*ptr })
     }
 
-    fn set(&self, block: usize) {
+    pub(crate) fn set(&self, block: usize) {
         let word = block / 64;
         let index = word / BITS_WORDS;
         if index >= BITS_PIECES {
@@ -1421,14 +1429,14 @@ impl Bits {
         }
     }
 
-    fn clear(&self, block: usize) {
+    pub(crate) fn clear(&self, block: usize) {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
             piece[word % BITS_WORDS].fetch_and(!(1u64 << (block % 64)), Ordering::SeqCst);
         }
     }
 
-    fn clear_range(&self, first: usize, last: usize) {
+    pub(crate) fn clear_range(&self, first: usize, last: usize) {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1441,7 +1449,7 @@ impl Bits {
         }
     }
 
-    fn all(&self, first: usize, last: usize) -> bool {
+    pub(crate) fn all(&self, first: usize, last: usize) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1456,6 +1464,22 @@ impl Bits {
             block = until;
         }
         first < last
+    }
+
+    pub(crate) fn any(&self, first: usize, last: usize) -> bool {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            if let Some(piece) = self.piece(word)
+                && piece[word % BITS_WORDS].load(Ordering::SeqCst) & mask != 0
+            {
+                return true;
+            }
+            block = until;
+        }
+        false
     }
 }
 
@@ -1713,6 +1737,7 @@ fn guard(start: usize, end: usize) -> Option<(Vec<usize>, Option<PendingNote>)> 
         if g.is_covered(first, end.div_ceil(BLOCK))
             && g.dirty.range(first..end.div_ceil(BLOCK)).next().is_none()
             && (g.absent.is_empty() || g.absent.range(first..end.div_ceil(BLOCK)).next().is_none())
+            && !meets_alone(&g, first, end.div_ceil(BLOCK))
         {
             return Some((Vec::new(), None));
         }
@@ -1748,6 +1773,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
         if g.is_covered(first, last)
             && g.dirty.range(first..last).next().is_none()
             && (g.absent.is_empty() || g.absent.range(first..last).next().is_none())
+            && !meets_alone(&g, first, last)
         {
             return (Vec::new(), None);
         }
@@ -1782,7 +1808,18 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
             dirty.clear();
             dirty.extend(g.dirty.range(first..last).copied());
             for &block in dirty.iter() {
-                if g.absent.contains(&block) || g.clean.contains(&block) {
+                if left_alone(&g, block) {
+                    if g.protected.remove(&block) {
+                        g.clean.remove(&block);
+                        let _opened = release_aliases(&mut g, block);
+                        #[cfg(feature = "diagnostics")]
+                        crate::vmcalls::aliases_released(_opened);
+                    }
+                    g.absent.remove(&block);
+                    g.dirty.insert(block);
+                    PUBLISHED.clear(block);
+                    written_blocks.push(block);
+                } else if g.absent.contains(&block) || g.clean.contains(&block) {
                     g.dirty.remove(&block);
                 } else if g.protected.contains(&block) {
                     // Written through the runtime, still read-only.
@@ -1820,6 +1857,25 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     let mut uncommitted_until = first;
     for block in first..=last {
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
+        if block < last && left_alone(&g, block) {
+            if is_clean {
+                next_clean += 1;
+            }
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
+            }
+            if g.protected.remove(&block) {
+                let _opened = release_aliases(&mut g, block);
+                #[cfg(feature = "diagnostics")]
+                crate::vmcalls::aliases_released(_opened);
+            }
+            g.clean.remove(&block);
+            g.absent.remove(&block);
+            g.dirty.insert(block);
+            PUBLISHED.clear(block);
+            written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+            continue;
+        }
         let mut open = block < last && !is_clean;
         if open && g.absent.contains(&block) {
             if block >= uncommitted_until {
@@ -2058,10 +2114,42 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
+/// Whether `block` is left open for now: the kernel is writing it, or the
+/// runtime is in a change of its mapping.
+fn left_alone(g: &Guards, block: usize) -> bool {
+    g.kernel
+        .iter()
+        .chain(&g.changing)
+        .any(|&(first, last)| (first..last).contains(&block))
+}
+
+/// Whether any block of `[first, last)` is left alone.
+fn meets_alone(g: &Guards, first: usize, last: usize) -> bool {
+    g.kernel.iter().chain(&g.changing).any(|&(a, b)| a < last && first < b)
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
+    if meets_alone(g, from, to) {
+        for block in from..to {
+            if left_alone(g, block) {
+                if g.protected.remove(&block) {
+                    g.clean.remove(&block);
+                    let _opened = release_aliases(g, block);
+                    #[cfg(feature = "diagnostics")]
+                    crate::vmcalls::aliases_released(_opened);
+                }
+                g.absent.remove(&block);
+                g.dirty.insert(block);
+                PUBLISHED.clear(block);
+            } else {
+                protect(g, block, block + 1);
+            }
+        }
+        return;
+    }
     let _zone = larp_tracy::zone!("guards: protect blocks");
     wait_off_lock_open_range(from, to);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
@@ -2529,6 +2617,59 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     r
 }
 
+/// Before the runtime writes title memory `[at, at + len)` through the
+/// kernel (which does not fault into our write handler): the guarded
+/// blocks are opened. Same as [`kernel_write_begins`] (reference name).
+pub fn kernel_will_write(at: usize, len: usize) {
+    write_begins(at, len);
+}
+
+/// The kernel writes title memory `[at, at + len)` until what this returns
+/// is dropped ([`kernel_writing`]): its guarded blocks are opened, pending
+/// lazy pages materialized, and refreshes leave those blocks alone while the
+/// kernel's write is in flight.
+pub struct KernelWrite(usize, usize);
+
+impl Drop for KernelWrite {
+    fn drop(&mut self) {
+        if self.0 == self.1 {
+            return;
+        }
+        let mut g = guards_mut();
+        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
+            g.kernel.swap_remove(i);
+        }
+    }
+}
+
+/// The runtime is about to have the kernel write title memory `[at, at + len)`
+/// (a file read): its guarded blocks are opened and no refresh guards them
+/// again before what this returns is dropped, at the end of that call.
+pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    {
+        let mut made = 0;
+        crate::um::lazy::each_pending(at, len, |page| {
+            made += u64::from(crate::um::lazy::materialize(page));
+        });
+        crate::um::lazy::for_kernel(made);
+        let _stripes = lock_block_stripes(at, at.saturating_add(len));
+        let mut g = guards_mut();
+        let _opened = open(&mut g, at, at.saturating_add(len));
+        if len != 0 {
+            let absent: Vec<usize> = g.absent.range(first..last).copied().collect();
+            for block in absent {
+                g.absent.remove(&block);
+                PUBLISHED.clear(block);
+            }
+            if !g.kernel.contains(&(first, last)) {
+                g.kernel.push((first, last));
+            }
+        }
+    }
+    KernelWrite(first, if len == 0 { first } else { last })
+}
+
 /// Before the runtime writes title memory `[at, at + len)` (a file read into
 /// it, a storage read and its decode into the destination): the guarded
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
@@ -2777,12 +2918,20 @@ fn install_gap() {
 pub struct Remapping {
     _held: Span,
     since: std::time::Instant,
+    at: usize,
+    len: usize,
 }
 
 impl Drop for Remapping {
     fn drop(&mut self) {
         REMAPS[2].fetch_add(self.since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         CHANGING.set(CHANGING.get().saturating_sub(1));
+        // The change is done: what is there now may be guarded again.
+        let mut g = guards_mut();
+        if !g.changing.is_empty() {
+            let end = self.at.saturating_add(self.len);
+            g.changing.retain(|&(a, b)| b <= self.at || a >= end);
+        }
     }
 }
 
@@ -2825,6 +2974,8 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     Remapping {
         _held: held,
         since: std::time::Instant::now(),
+        at,
+        len,
     }
 }
 
@@ -2856,10 +3007,91 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     Some(Reading(s.read(at, end)))
 }
 
+/// The runtime gave the title memory at `[at, at + len)`, allocated or
+/// committed: what was known of holes there is asked again.
+pub fn title_memory_allocated(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // Install the fault handlers before the title touches any new memory:
+    // the lazy-page materialization and mapping-gap handlers must be ahead
+    // of the crash reporter.
+    install();
+    install_gap();
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let _stripes = lock_block_stripes(at, at.saturating_add(len));
+    let mut g = guards_mut();
+    let blocks: Vec<usize> = g.absent.range(first..last).copied().collect();
+    for block in blocks {
+        g.absent.remove(&block);
+        PUBLISHED.clear(block);
+    }
+}
+
+/// The end of the allocation at `at`, if `inside` lies in it; else `at`.
+fn allocation_end(at: usize, inside: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let ask = |address: usize| {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+        (n != 0 && info.AllocationBase as usize == at)
+            .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
+    };
+    let mut end = at;
+    let mut next = ask(inside.max(at));
+    while let Some(to) = next {
+        end = to;
+        next = ask(to);
+    }
+    end
+}
+
+/// The runtime is about to unmap title memory `[at, at + len)`: nothing of
+/// ours stands there any more. Its protection goes with it, and until the
+/// change is done no refresh guards what is there.
+pub fn title_memory_unmapping(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    install();
+    install_gap();
+    crate::finals::remapped(at, len);
+    unguarded(at, len);
+    if CHANGING.get() > 0 {
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        let mut g = guards_mut();
+        match g.changing.last_mut() {
+            Some(before) if before.1 == first => before.1 = last,
+            _ => g.changing.push((first, last)),
+        }
+    }
+}
+
+/// The title is about to free or decommit memory of its own,
+/// `[at, at + len)`, or with no length the whole allocation at `at`: what
+/// was noted of its blocks (guarded, clean, absent, views, GPU-read-only)
+/// would be taken for true of the next memory at the address.
+pub fn title_memory_freed(at: usize, len: usize) {
+    let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+    if len != 0 {
+        crate::shadow::gpu_readonly_freed(at, len);
+    } else if crate::shadow::has_gpu_readonly_from(at) {
+        crate::shadow::gpu_readonly_freed(at, end.saturating_sub(at));
+    }
+    if end > at {
+        crate::finals::remapped(at, end - at);
+        unguarded(at, end - at);
+    }
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    install();
+    install_gap();
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);
@@ -2887,8 +3119,13 @@ fn unguarded(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let range = first..last;
     let _stripes = lock_block_stripes(at, at.saturating_add(len));
+    crate::inplace::views_gone(at, len);
+    crate::inplace::title_memory_freeing(at, len);
     let mut g = guards_mut();
     crate::titleviews::views_gone(at, len);
+    if !g.changing.is_empty() {
+        g.changing.retain(|&(a, b)| b <= at || a >= at.saturating_add(len));
+    }
     PUBLISHED.clear_range(first, last);
     bump_region_epochs(at, at.saturating_add(len));
     g.uncover(first, last);
@@ -3002,6 +3239,32 @@ fn open_unaliased_block(
 
 /// Opens a guarded block at `at` (or returns `true` if another thread already
 /// made it read-write). Returns `(handled, guard_fault, observed_fault)`.
+/// Compatibility helpers for the unified-memory in-place module: whether a
+/// block of `[start, end)` is view memory read-only by our hand, and whether
+/// nothing of `[start, end)` can have been written since an asking noted it.
+pub(crate) fn guarded(start: usize, end: usize) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last {
+        return false;
+    }
+    let g = guards_read();
+    g.protected.range(first..last).next().is_some()
+}
+
+pub(crate) fn guarded_clean(start: usize, end: usize) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last {
+        return true;
+    }
+    {
+        let g = guards_read();
+        if !g.protected.range(first..last).copied().eq(first..last) {
+            return false;
+        }
+    }
+    PUBLISHED.all(first, last)
+}
+
 fn try_open_guarded_inner(at: usize) -> (bool, bool, bool) {
     let block = at / BLOCK;
     let stripe_idx = block_stripe(block);
@@ -3059,6 +3322,27 @@ pub(crate) fn try_open_guarded(at: usize) -> bool {
     handled
 }
 
+/// A title thread touched a pending lazy page at `at` (faulting from `rip`):
+/// map it, open any guard on the same block, and warm the following pending
+/// pages of its contiguous run. True when the page was mapped.
+fn lazy_touched(at: usize, rip: usize) -> bool {
+    if !crate::um::lazy::materialize(at) {
+        return false;
+    }
+    let _ = try_open_guarded_inner(at);
+    crate::um::lazy::touched(rip);
+    let page = at / BLOCK * BLOCK;
+    let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
+    let mut ahead = 0;
+    for next in (page + BLOCK..page + run).step_by(BLOCK) {
+        if crate::um::lazy::pending(next) && crate::um::lazy::materialize(next) {
+            ahead += 1;
+        }
+    }
+    crate::um::lazy::touched_ahead(ahead);
+    true
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 fn install() {
@@ -3071,6 +3355,16 @@ fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;
+        // A page of the lazy title-memory table is mapped on first touch.
+        // The title may fault on either a read or a write here; map the
+        // page and let the instruction run again.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::um::lazy::pending(r.ExceptionInformation[1])
+            && lazy_touched(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE

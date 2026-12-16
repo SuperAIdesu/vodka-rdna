@@ -375,6 +375,122 @@ pub(crate) fn steps_line(frames: f64) {
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+/// Compatibility shim for the unified-memory lazy-page path: whether copies
+/// are made here and not by the kernel.
+pub(crate) fn on() -> bool {
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn safe_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    install();
+    // SAFETY: caller guarantees the destination is writable for `len` bytes
+    // and faults are caught by the vectored handler.
+    unsafe { read_in_place(dst, src, len) == 0 }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn copy_through(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    use crate::um::lazy::{Piece, read_through, refused, run, wrote_through};
+    let mut done = 0;
+    while done < len {
+        let (from, n) = run(src as usize + done, len - done);
+        let (to, m) = run(dst as usize + done, len - done);
+        let n = n.min(m);
+        let from = match from {
+            Piece::Plain => src as usize + done,
+            Piece::Through(window) => {
+                read_through(n);
+                window
+            }
+            Piece::Hole => {
+                refused();
+                return false;
+            }
+        };
+        let (to, told) = match to {
+            Piece::Plain => (dst as usize + done, false),
+            Piece::Through(window) => (window, true),
+            Piece::Hole => {
+                refused();
+                return false;
+            }
+        };
+        if unsafe { safe_copy(to as *mut u8, from as *const u8, n) } == false {
+            return false;
+        }
+        if told {
+            wrote_through(n);
+        }
+        done += n;
+    }
+    true
+}
+
+/// Copies `len` bytes, following the unified-memory lazy page table on either
+/// side. False if a page of the source cannot be read or one of the
+/// destination cannot be written; then some of the bytes may have been copied.
+///
+/// # Safety
+/// What is not title memory must be valid mapped memory.
+pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::um::lazy::touches(src as usize, len) || crate::um::lazy::touches(dst as usize, len) {
+            return unsafe { copy_through(dst, src, len) };
+        }
+        unsafe { safe_copy(dst, src, len) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, src, len);
+        false
+    }
+}
+
+/// Reads `len` bytes of title memory at `src` into `dst` for memory the
+/// processor reaches uncached (write-combined): follows the unified-memory
+/// lazy table on the source, and otherwise copies in place with our fault
+/// backstop. False if a page of the source cannot be read (then some of
+/// `dst` may be written).
+///
+/// # Safety
+/// `dst` is mapped writable memory of ours of `len` bytes.
+pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::um::lazy::{Piece, read_through, refused, run};
+        if !crate::um::lazy::touches(src as usize, len) {
+            return unsafe { safe_copy(dst, src, len) };
+        }
+        let mut done = 0;
+        while done < len {
+            let (from, n) = run(src as usize + done, len - done);
+            let from = match from {
+                Piece::Plain => unsafe { src.add(done) },
+                Piece::Through(window) => {
+                    read_through(n);
+                    window as *const u8
+                }
+                Piece::Hole => {
+                    refused();
+                    return false;
+                }
+            };
+            if !unsafe { safe_copy(dst.add(done), from, n) } {
+                return false;
+            }
+            done += n;
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, src, len);
+        false
+    }
+}
+
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {

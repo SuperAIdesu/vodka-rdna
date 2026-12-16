@@ -699,3 +699,10 @@ pub(crate) fn ready(
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }
+
+/// Compatibility shims for the unified-memory module's in-place byte-range
+/// hooks (`crate::um`): the target's raw-address copying tracks these pages
+/// through its own directory and has no separate whole/let-go registry yet.
+pub(crate) fn whole(_at: usize, _len: usize) {}
+
+pub(crate) fn let_go(_at: usize, _len: usize) {}
