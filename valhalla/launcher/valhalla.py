@@ -88,30 +88,19 @@ FRAME_CAPS = [("20 fps", "20"), ("30 fps", "30"), ("40 fps", "40"), ("60 fps", "
 class Settings:
     preset: str = "High"
     resolution: str = "2560x1440"
-    upscaler: str = "fsr"  # "fsr": AMD FSR on the PC; "game": the title's own
+    upscaler: str = "fsr"  # "fsr": AMD FidelityFX FSR; "game": the title's own
     fsr_quality: str = "Quality"
-    fsr4: bool = False  # FSR 4 needs ./setup.sh fsr4
-    frame_generation: bool = False  # AMD frame generation (FG=1 / LARP_FRAME_GENERATION=2x), needs FSR
-    ui_plane: bool = False  # the interface on a 4K plane of its own below 4K output
+    frame_generation: bool = False  # AMD FSR frame generation (FG=1 / LARP_FRAME_GENERATION=2x), needs FSR
+    ui_plane: bool = False  # separate 4K interface plane at 3840x2160
     frame_cap: str = "60 fps"
     fullscreen: bool = True  # borderless (default) vs windowed
-    pillarbox: bool = False  # unsupported by the target runtime
+    ultrawide: bool = False  # LARP_ULTRAWIDE=1: monitor resolution + aspect/UI patches
     console: str = "series-x"  # or "series-s": lighter settings, lower resolution
-    reflections_hold: bool = True
-    ambient: float = 0.8
-    ray_tracing: bool = False  # host ray tracing (LARP_RT); off by Strix default
-    hardware_rt: bool = False
-    safe_mode: bool = False
-    native_graphics: bool = False
-    low_memory: bool = False
-    pipeline_wait_ms: int = 30
-    stats_overlay: bool = True
+    ray_tracing: bool = False  # host hardware ray tracing (LARP_RT=hardware); off by Strix default
+    stats_overlay: bool = True  # LARP_PERF_OVERLAY=1 (F9 cycles Full/Simple/Off)
     skip_intro: bool = True
     mouse_keyboard: bool = True  # PC controls through bindings.ini (KBM_PC)
-    mouse_sens: float = 1.0
-    mouse_invert_y: bool = False
-    f4_capture: bool = False  # F4/capture: power-of-two frames (CAPTURE=1)
-    hw_log: bool = True
+    debug_capture: bool = False  # CAPTURE=1: save power-of-two frames to captures/
     game_dir: str = ""  # the game's folder (its own files)
 
     def game_path(self) -> Path:
@@ -131,6 +120,11 @@ class Settings:
             data = json.loads(SETTINGS_FILE.read_text())
         except (OSError, ValueError):
             return Settings()
+        # Migrate the old xmem launcher keys.
+        if "ultrawide" not in data and data.get("pillarbox") is True:
+            data["ultrawide"] = True
+        if "debug_capture" not in data and "f4_capture" in data:
+            data["debug_capture"] = bool(data["f4_capture"])
         known = {f.name for f in fields(Settings)}
         return Settings(**{k: v for k, v in data.items() if k in known})
 
@@ -140,10 +134,7 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
-    # Tuned on the earlier test PC (30.11.2026, RX 9070 XT, Ryzen 5 7500F, free roam): 1440p with FSR 4
-    # Quality 26.1 ms a frame (run 226), without FSR ~26-32 ms (runs 196, 204-212). The target machine is
-    # now a Strix Halo APU (Ryzen AI Max+ 395, Radeon 8060S, unified memory); the values are unchanged in
-    # this pass. Series X is the Strix default.
+    # Strix Halo (Ryzen AI Max+ 395 / Radeon 8060S, unified memory) presets.
     "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", frame_cap="30 fps", console="series-x",
                 ray_tracing=False),
     "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", frame_cap="60 fps", console="series-x",
@@ -185,19 +176,36 @@ def launch_env(s: Settings) -> dict[str, str]:
         "KBM_PC": "1" if s.mouse_keyboard else "0",
         "NATIVE_INPUT": "0",
         "ONE_PAD": "1",
+        "USE_SYSTEM_WINE": "1",
+        "LARP_ULTRAWIDE": "1" if s.ultrawide else "0",
+        "LARP_PERF_OVERLAY": "1" if s.stats_overlay else "0",
         "LARP_FRAME_RATE": dict(FRAME_CAPS).get(s.frame_cap, "60"),
         "LARP_DISPLAY_MODE": "borderless" if s.fullscreen else "windowed",
         **data_env(),
     }
     if s.skip_intro:
         env["SKIP_INTRO"] = "1"
-    if s.f4_capture:
+    if s.debug_capture:
         env["CAPTURE"] = "1"
     if s.ui_plane:
         env["LARP_4K_UI_PLANE"] = "1"
     if fsr:
         env["LARP_UPSCALER_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):.4f}".rstrip("0").rstrip(".")
     return env
+
+
+def fsr4_installed() -> bool:
+    """Whether the FSR 4 driver DLLs are staged in LARP_HOME/dlls/fsr4."""
+    return (BASE / "dlls" / "fsr4" / "amdxc64.dll").exists() and (BASE / "dlls" / "fsr4" / "amdxcffx64.dll").exists()
+
+
+def parse_last_fps(text: str) -> str | None:
+    """Parse the newest target frame-rate line from a play log excerpt."""
+    lines = re.findall(r"(\d+(?:\.\d+)?) fps, ([\d.]+) ms/frame.*?(\d+) draws/frame", text)
+    if not lines:
+        return None
+    fps, ms, draws = lines[-1]
+    return f"{float(fps):.1f} fps · {float(ms):.1f} ms a frame · {float(draws):.0f} draws"
 
 
 def game_pids() -> list[int]:
@@ -225,15 +233,11 @@ def last_fps() -> str | None:
             tail = f.read().decode(errors="replace")
     except OSError:
         return None
-    lines = re.findall(r"stats: frame fps=([\d.]+) frame_ms=([\d.]+).*? draws=([\d.]+)", tail)
-    if not lines:
-        return None
-    fps, ms, draws = lines[-1]
-    return f"{float(fps):.1f} fps · {float(ms):.1f} ms a frame · {float(draws):.0f} draws"
+    return parse_last_fps(tail)
 
 
 def wine_version() -> str | None:
-    """System Wine's version (xmem needs plain Wine: under Proton 11.0 the world stayed black)."""
+    """System Wine's version (the validated Linux path uses Wine 11.23; Proton auto-detect was disabled)."""
     if not Path("/usr/bin/wine").exists():
         return None
     try:
@@ -604,7 +608,7 @@ def run_window() -> int:
             self.started_at = 0.0
             self.game: subprocess.Popen | None = None
             self.tool: QProcess | None = None
-            self.setWindowTitle("vodka-rdna")
+            self.setWindowTitle("VODKA — vodka-rdna")
             self.resize(1120, 740)
             self.setMinimumSize(980, 640)
             self.backdrop = Backdrop()
@@ -616,7 +620,7 @@ def run_window() -> int:
             # The top bar.
             bar = QHBoxLayout()
             bar.setContentsMargins(40, 18, 40, 0)
-            bar.addWidget(label("VALHALLA", "wordmark"))
+            bar.addWidget(label("VODKA", "wordmark"))
             bar.addSpacing(34)
             self.stack = QStackedWidget()
             self.nav = QButtonGroup(self)
@@ -632,7 +636,7 @@ def run_window() -> int:
             self.side_status = label("", "credit")
             bar.addWidget(self.side_status)
             bar.addSpacing(18)
-            bar.addWidget(label("by Slaktarn", "credit"))
+            bar.addWidget(label("vodka-rdna · Strix Halo", "credit"))
             v.addLayout(bar)
             v.addWidget(self.stack, 1)
 
@@ -667,7 +671,7 @@ def run_window() -> int:
             presets = QHBoxLayout()
             presets.setSpacing(0)
             self.preset_buttons = QButtonGroup(self)
-            names = ["Low", "Medium", "High", "Ultra", "S70", "Custom"]
+            names = ["Low", "Medium", "High", "Ultra", "Custom"]
             for i, name in enumerate(names):
                 b = QPushButton(name.upper())
                 b.setObjectName("segfirst" if i == 0 else "seglast" if i == len(names) - 1 else "seg")
@@ -713,23 +717,24 @@ def run_window() -> int:
             area, v = page("Graphics", "Picture and AMD FidelityFX. Changes apply the next time the game starts.")
             rows = group(v, "Display")
             self.fullscreen = Toggle()
-            rows.add("Fullscreen", "The whole screen instead of a window; the resolution below becomes the "
-                     "screen mode.", self.fullscreen)
-            self.pillarbox = Toggle()
-            rows.add("Black bars on other shapes", "With fullscreen on a screen that is not 16:9: the picture "
-                     "stays whole and centred, with black bars beside it, instead of stretching or cropping.",
-                     self.pillarbox)
+            rows.add("Borderless fullscreen", "A borderless window instead of a decorated one; turn off for windowed mode.",
+                     self.fullscreen)
+            self.ultrawide = Toggle()
+            rows.add("Ultrawide / any resolution", "Render at the monitor's own resolution with the ultrawide aspect and "
+                     "UI patches (LARP_ULTRAWIDE=1). Its options are in bin/ultrawide/uw-options.ini, which is created "
+                     "on first use; with auto_res enabled the resolution below is ignored.", self.ultrawide)
             self.resolution = QComboBox()
             self.resolution.addItems(RESOLUTIONS)
-            rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
+            rows.add("Output resolution", "The size the game renders its frame for (16:9 presets; ultrawide uses the monitor).", self.resolution)
             self.frame_cap = QComboBox()
             self.frame_cap.addItems([n for n, _ in FRAME_CAPS])
-            rows.add("Frame rate cap", "The pace the game runs its frames at.", self.frame_cap)
+            rows.add("Frame rate cap", "The pace the game runs its frames at (LARP_FRAME_RATE).", self.frame_cap)
             rows = group(v, "AMD FidelityFX")
             self.upscaler = QComboBox()
             self.upscaler.addItem("AMD FSR", "fsr")
             self.upscaler.addItem("The game's own", "game")
-            rows.add("Upscaler", "AMD FSR 4 on the PC, or the game's own upscaling.", self.upscaler)
+            rows.add("Upscaler", "AMD FidelityFX FSR (FSR 4 when installed under dlls/fsr4, else FSR 3.1), or the game's "
+                     "own upscaling.", self.upscaler)
             self.fsr_quality = QComboBox()
             for name, scale in FSR_QUALITY:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
@@ -737,33 +742,16 @@ def run_window() -> int:
                      "own; Quality = 2/3, as on the Xbox): higher is sharper, above all in the distance, and costs "
                      "fps. Native AA renders at full size.", self.fsr_quality)
             self.ui_plane = Toggle()
-            rows.add("Sharp 4K interface", "The HUD and menus get a 4K plane of their own at 1080p/1440p, "
-                     "composed over the smaller scene: text and the minimap stay crisp instead of upscaling "
-                     "with the picture.", self.ui_plane)
-            self.fsr4 = Toggle()
+            rows.add("Separate 4K interface plane", "At 3840x2160 output, keep the HUD and menus on a separate interface "
+                     "plane (LARP_4K_UI_PLANE=1) so frame generation keeps the UI intact.", self.ui_plane)
             self.frame_generation = Toggle()
-            rows.add("Frame generation", "AMD frame generation (needs AMD FSR): about 40% more frames on screen "
-                     "(1440p: ~27 real, ~53 shown fps); the game still reacts at its real frame rate.", self.frame_generation)
+            rows.add("Frame generation", "AMD FSR frame generation (2x, needs AMD FSR): generated frames are shown "
+                     "between the game's own; the game still reacts at its real frame rate.", self.frame_generation)
             rows = group(v, "Lighting")
-            slider = QWidget()
-            sh = QHBoxLayout(slider)
-            sh.setContentsMargins(0, 0, 0, 0)
-            self.ambient = QSlider(Qt.Horizontal)
-            self.ambient.setRange(40, 140)
-            self.ambient.setFixedWidth(150)
-            self.ambient_label = label("", "rowdesc")
-            self.ambient_label.setFixedWidth(34)
-            sh.addWidget(self.ambient)
-            sh.addWidget(self.ambient_label)
-            rows.add("Indirect light", "The strength of the light that stands in for ray-traced bounce light.", slider)
-            self.reflections_hold = Toggle()
             self.ray_tracing = Toggle()
-            rows.add("Ray tracing", "Experimental. The game's ray-traced indirect light, about a third slower.",
+            rows.add("Ray tracing", "Host hardware ray tracing (LARP_RT=hardware). Software-walk RT is not available "
+                     "in this build; leaving this off runs with an empty TLAS. Hardware RT is ~2-5 fps lower on Strix.",
                      self.ray_tracing)
-            self.hardware_rt = Toggle()
-            rows.add("Ray tracing on the GPU", "The card's own BVH64 traversal instead of the software walk: "
-                     "faster with ray tracing on, but not yet verified picture-for-picture on this machine.",
-                     self.hardware_rt)
             v.addStretch(1)
             self.stack.addWidget(area)
 
@@ -780,40 +768,22 @@ def run_window() -> int:
             g.addButton(self.series_s)
             ph.addWidget(self.series_x)
             ph.addWidget(self.series_s)
-            rows.add("Console", "The game picks its resolution, memory budgets and effects by it. "
-                     "Series S suits weaker graphics cards. Note (29.11.2026): with this build "
-                     "Series S stops within a second of starting (3 of 3 runs); use Series X.", pick)
-            rows = group(v, "Engine")
-            self.safe_mode = Toggle()
-            self.low_memory = Toggle()
-            self.pipeline_wait = QSpinBox()
-            self.pipeline_wait.setRange(0, 500)
-            self.pipeline_wait.setSuffix(" ms")
-            self.native_graphics = Toggle()
-            rows.add("Native pipeline variants", "A host graphics pipeline per drawn target layout instead of "
-                     "one per shader set: fills in draws the first-only choice left out and translates the "
-                     "console's fixed triangles. New layouts compile the first time they appear "
-                     "(a one-time hitch each).", self.native_graphics)
+            rows.add("Console", "The game picks its resolution, memory budgets and effects by it. Series X is the "
+                     "validated Strix default; Series S uses lighter budgets.", pick)
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
-            rows.add("Stats overlay", "Real and final fps and the frame's parts. F3 shows and hides it.",
-                     self.stats_overlay)
+            rows.add("Performance HUD", "Shows FPS, frame time, GPU/CPU use, memory and pipeline stats in the top-left "
+                     "corner (LARP_PERF_OVERLAY=1). F9 cycles Full → Simple → Off.", self.stats_overlay)
             self.skip_intro = Toggle()
-            rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
+            rows.add("Skip the intro", "Skip the intro screens into the menu (LARP_SKIP_INTRO=1).", self.skip_intro)
+            self.debug_capture = Toggle()
+            rows.add("Save debug frames", "Save power-of-two frames to the captures folder (CAPTURE=1).", self.debug_capture)
             rows = group(v, "Controls")
             self.mouse_keyboard = Toggle()
-            rows.add("Mouse and keyboard", "PC controls: click into the window and the mouse turns the camera, "
-                     "left/right button shoot/aim. Esc or P frees the mouse, F2 switches it on and off.",
+            rows.add("Mouse and keyboard", "PC controls through bindings.ini (KBM_PC=1): mouse turns the camera, "
+                     "left/right button shoot/aim. Aim sensitivity and invert Y live in F10 → Controls or bindings.ini "
+                     "(`[` / `]` adjust sensitivity live); F6 frees the cursor, F9 toggles the HUD, F10 opens settings.",
                      self.mouse_keyboard)
-            self.mouse_sens = QDoubleSpinBox()
-            self.mouse_sens.setRange(0.1, 10.0)
-            self.mouse_sens.setSingleStep(0.1)
-            self.mouse_sens.setDecimals(1)
-            rows.add("Mouse sensitivity", "How far the camera turns per mouse pixel (1.0: 0.065 degrees, a full turn in about 5,500 pixels).", self.mouse_sens)
-            self.mouse_invert_y = Toggle()
-            rows.add("Invert mouse Y", "Mouse forward looks down.", self.mouse_invert_y)
-            self.f4_capture = Toggle()
-            self.hw_log = Toggle()
             v.addStretch(1)
             self.stack.addWidget(area)
 
@@ -871,19 +841,14 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
-                    self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
-                    self.mouse_keyboard, self.mouse_invert_y, self.fullscreen, self.pillarbox, self.ui_plane,
-                    self.native_graphics, self.hardware_rt]
+            return [self.frame_generation, self.ray_tracing, self.stats_overlay, self.skip_intro,
+                    self.debug_capture, self.mouse_keyboard, self.fullscreen, self.ultrawide, self.ui_plane]
 
         def connect_changes(self) -> None:
             for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles() + [self.series_x, self.series_s]:
                 w.toggled.connect(self.changed)
-            self.ambient.valueChanged.connect(self.changed)
-            self.pipeline_wait.valueChanged.connect(self.changed)
-            self.mouse_sens.valueChanged.connect(self.changed)
 
         def show_settings(self) -> None:
             s = self.s
@@ -891,29 +856,18 @@ def run_window() -> int:
             self.resolution.setCurrentText(s.resolution)
             self.frame_cap.setCurrentText(s.frame_cap)
             self.fullscreen.setChecked(s.fullscreen)
-            self.pillarbox.setChecked(s.pillarbox)
-            self.ambient.setValue(int(round(s.ambient * 100)))
-            self.reflections_hold.setChecked(s.reflections_hold)
+            self.ultrawide.setChecked(s.ultrawide)
             self.ray_tracing.setChecked(s.ray_tracing)
-            self.hardware_rt.setChecked(s.hardware_rt)
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
             found = self.fsr_quality.findData(s.fsr_quality)
             self.fsr_quality.setCurrentIndex(found if found >= 0 else self.fsr_quality.findData("Quality"))
-            self.fsr4.setChecked(s.fsr4)
             self.frame_generation.setChecked(s.frame_generation)
             self.ui_plane.setChecked(s.ui_plane)
             (self.series_s if s.console == "series-s" else self.series_x).setChecked(True)
-            self.safe_mode.setChecked(s.safe_mode)
-            self.low_memory.setChecked(s.low_memory)
-            self.native_graphics.setChecked(s.native_graphics)
-            self.pipeline_wait.setValue(int(s.pipeline_wait_ms))
             self.stats_overlay.setChecked(s.stats_overlay)
             self.skip_intro.setChecked(s.skip_intro)
             self.mouse_keyboard.setChecked(s.mouse_keyboard)
-            self.mouse_sens.setValue(float(s.mouse_sens))
-            self.mouse_invert_y.setChecked(s.mouse_invert_y)
-            self.f4_capture.setChecked(s.f4_capture)
-            self.hw_log.setChecked(s.hw_log)
+            self.debug_capture.setChecked(s.debug_capture)
             for b in self.preset_buttons.buttons():
                 b.setChecked(b.property("preset") == s.preset)
             self.refresh()
@@ -924,42 +878,31 @@ def run_window() -> int:
             s.resolution = self.resolution.currentText()
             s.frame_cap = self.frame_cap.currentText()
             s.fullscreen = self.fullscreen.isChecked()
-            s.pillarbox = self.pillarbox.isChecked()
-            s.ambient = self.ambient.value() / 100
-            s.reflections_hold = self.reflections_hold.isChecked()
+            s.ultrawide = self.ultrawide.isChecked()
             s.ray_tracing = self.ray_tracing.isChecked()
-            s.hardware_rt = self.hardware_rt.isChecked()
             s.upscaler = self.upscaler.currentData()
             s.fsr_quality = self.fsr_quality.currentData()
-            s.fsr4 = self.fsr4.isChecked()
             s.frame_generation = self.frame_generation.isChecked()
             s.ui_plane = self.ui_plane.isChecked()
             s.console = "series-s" if self.series_s.isChecked() else "series-x"
-            s.safe_mode = self.safe_mode.isChecked()
-            s.low_memory = self.low_memory.isChecked()
-            s.native_graphics = self.native_graphics.isChecked()
-            s.pipeline_wait_ms = self.pipeline_wait.value()
             s.stats_overlay = self.stats_overlay.isChecked()
             s.skip_intro = self.skip_intro.isChecked()
             s.mouse_keyboard = self.mouse_keyboard.isChecked()
-            s.mouse_sens = round(self.mouse_sens.value(), 1)
-            s.mouse_invert_y = self.mouse_invert_y.isChecked()
-            s.f4_capture = self.f4_capture.isChecked()
-            s.hw_log = self.hw_log.isChecked()
+            s.debug_capture = self.debug_capture.isChecked()
 
         def refresh(self) -> None:
             s = self.s
             fsr = self.upscaler.currentData() == "fsr" and (FIDELITYFX / "amd_fidelityfx_loader_dx12.dll").exists()
-            for w in (self.fsr4, self.frame_generation):
-                w.setEnabled(fsr)
-            self.pillarbox.setEnabled(self.fullscreen.isChecked())
-            self.ui_plane.setEnabled(self.resolution.currentText() != "3840x2160")
-            self.hardware_rt.setEnabled(self.ray_tracing.isChecked())
-            self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
-            up = f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else f"GAME UPSCALER {s.fsr_quality}"
-            chips = [s.resolution, up.upper(),
-                     "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
-                     "SERIES S" if s.console == "series-s" else "SERIES X", s.frame_cap.upper()]
+            self.frame_generation.setEnabled(fsr)
+            self.resolution.setEnabled(not self.ultrawide.isChecked())
+            self.ui_plane.setEnabled(self.resolution.currentText() == "3840x2160" and not self.ultrawide.isChecked())
+            up = f"FSR {s.fsr_quality}" if s.upscaler == "fsr" else f"GAME UPSCALER {s.fsr_quality}"
+            fsr_kind = "FSR 4" if fsr4_installed() else "FSR"
+            if s.upscaler == "fsr":
+                up = f"{fsr_kind} {s.fsr_quality}"
+            chips = [("ULTRAWIDE" if s.ultrawide else s.resolution), up.upper(),
+                     ("FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION"),
+                     ("SERIES S" if s.console == "series-s" else "SERIES X"), s.frame_cap.upper()]
             for c, text in zip(self.chip_labels, chips):
                 c.setText(text)
             bad = [what for what, _, ok in system_info() if not ok]
@@ -1042,8 +985,9 @@ def run_window() -> int:
                 self.side_status.setText("●  GAME RUNNING")
             else:
                 s = self.s
-                parts = [s.resolution,
-                         (f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else f"Game upscaler {s.fsr_quality}"),
+                parts = [("Ultrawide" if s.ultrawide else s.resolution),
+                         ((f"{'FSR 4' if fsr4_installed() else 'FSR'} {s.fsr_quality}") if s.upscaler == "fsr"
+                          else f"Game upscaler {s.fsr_quality}"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          ("Series S" if s.console == "series-s" else "Series X"), s.frame_cap]
                 self.status.setText("Ready")
@@ -1138,29 +1082,36 @@ def selftest() -> int:
     assert float(launch_env(Settings(fsr_quality="Native AA"))["LARP_UPSCALER_SCALE"]) == 1.0
     game = launch_env(Settings(upscaler="game", fsr_quality="Native AA"))
     assert game["FSR"] == "0" and "LARP_UPSCALER_SCALE" not in game and game["FG"] == "0", game
-    assert launch_env(Settings(f4_capture=True))["CAPTURE"] == "1" and "CAPTURE" not in launch_env(Settings())
+    assert launch_env(Settings(debug_capture=True))["CAPTURE"] == "1" and "CAPTURE" not in launch_env(Settings())
     fsr = launch_env(Settings(upscaler="fsr", resolution="1920x1080", fsr_quality="Quality"))
     assert fsr["FSR"] == "1" and float(fsr["LARP_UPSCALER_SCALE"]) == 0.6667, fsr
     assert launch_env(Settings(ray_tracing=True))["RT"] == "1"
     assert launch_env(Settings(fullscreen=True))["LARP_DISPLAY_MODE"] == "borderless"
     assert launch_env(Settings(fullscreen=False))["LARP_DISPLAY_MODE"] == "windowed"
+    assert launch_env(Settings(ultrawide=True))["LARP_ULTRAWIDE"] == "1"
+    assert launch_env(Settings(ultrawide=False))["LARP_ULTRAWIDE"] == "0"
+    assert launch_env(Settings(stats_overlay=True))["LARP_PERF_OVERLAY"] == "1"
+    assert launch_env(Settings(stats_overlay=False))["LARP_PERF_OVERLAY"] == "0"
+    assert launch_env(Settings())["USE_SYSTEM_WINE"] == "1"
     assert launch_env(Settings(ui_plane=True))["LARP_4K_UI_PLANE"] == "1"
     assert "LARP_4K_UI_PLANE" not in launch_env(Settings())
     assert launch_env(Settings(frame_generation=True))["FG"] == "1" and launch_env(Settings())["FG"] == "0"
     assert launch_env(Settings(upscaler="game", frame_generation=True))["FG"] == "0"
     assert "SKIP_INTRO" not in launch_env(Settings(skip_intro=False))
     assert launch_env(Settings(console="series-s"))["CONSOLE"] == "series-s"
+    assert parse_last_fps("x 33.2 fps, 30.1 ms/frame (1.0 ms), 7915 draws/frame; y") == \
+        "33.2 fps · 30.1 ms a frame · 7915 draws"
     s2 = apply_preset(Settings(), "Medium")
     assert s2.preset == "Medium" and apply_preset(s2, "nope").preset == "Custom"
     assert windows_path(Path("/a/b")) == "Z:\\a\\b"
     # Saves and the log stay outside the source tree (.larp-root policy).
     assert not inside_repo(Path(env["SAVES"])) and not inside_repo(LOG_FILE) and not inside_repo(DATA_ROOT)
-    # Every variable the launcher sets is read: by play.sh or the runtime's sources.
-    every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True, f4_capture=True,
-                     fullscreen=False, pillarbox=True, ui_plane=True, native_graphics=True, hardware_rt=True,
+    # Every variable the launcher sets is read: by play.sh/env.sh or the runtime's sources.
+    every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True,
+                     debug_capture=True, fullscreen=False, ultrawide=True, stats_overlay=True, ui_plane=True,
                      frame_generation=True)
     names = set(launch_env(every))
-    sources = [LAUNCH] + list((REPO / "crates").rglob("*.rs")) + list((REPO / "apps").rglob("*.rs"))
+    sources = [LAUNCH, REPO / "env.sh"] + list((REPO / "crates").rglob("*.rs")) + list((REPO / "apps").rglob("*.rs"))
     text = "\n".join(p.read_text(errors="replace") for p in sources if p.exists())
     if (REPO / "crates").exists():
         unread = sorted(n for n in names if n not in text)
