@@ -63,6 +63,7 @@ pub struct Runner {
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
@@ -70,6 +71,25 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     command
+}
+
+pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
+    config::validate_path("larpExe", exe)?;
+    Ok(exe
+        .parent()
+        .context("The LARP executable needs a parent directory")?
+        .to_owned())
+}
+
+fn resolve_runtime_dir(
+    root: &Path,
+    game_dir: &Path,
+    subdir: &str,
+    marker: &str,
+) -> Option<PathBuf> {
+    [root.join(subdir), game_dir.join("bin").join(subdir)]
+        .into_iter()
+        .find(|dir| dir.join(marker).is_file())
 }
 
 /// Pulls the latest replacement shaders from OG VODKA (`skuza-oss/vodka`) into
