@@ -329,22 +329,19 @@ fn switch_on(name: &str) -> bool {
 }
 
 fn in_place_value(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        Some(value) => {
-            value == "1"
-                || value.eq_ignore_ascii_case("on")
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("yes")
-        }
-        None => false,
-    }
+    !value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
-/// `LARP_INPLACE_SHADOW=1` (opt-in, default off): title buffers and windows
-/// whose bytes lie in unified memory are placed over title memory itself
+/// In-place title-buffer/window shadows (`LARP_INPLACE_SHADOW`, default on;
+/// `0`/`off`/`false`/`no` disables): title buffers and windows whose bytes
+/// lie in unified memory are placed over title memory itself
 /// (`crate::um::place_for`) instead of copied, so shaders read and write the
-/// title's bytes directly. Off until validated on Strix hardware; the default
-/// remains the lazy-want/copy path.
+/// title's bytes directly.
 pub(crate) fn in_place_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| in_place_value(std::env::var("LARP_INPLACE_SHADOW").ok().as_deref()))
@@ -7292,12 +7289,13 @@ mod in_place_gate_tests {
     use super::{in_place_let_go, in_place_value};
 
     #[test]
-    fn in_place_shadow_gate_defaults_off_and_accepts_only_explicit_on() {
-        assert!(!in_place_value(None));
-        assert!(!in_place_value(Some("")));
+    fn in_place_shadow_gate_defaults_on_and_accepts_explicit_disable() {
+        assert!(in_place_value(None));
+        assert!(in_place_value(Some("")));
         assert!(!in_place_value(Some("0")));
         assert!(!in_place_value(Some("off")));
         assert!(!in_place_value(Some("false")));
+        assert!(!in_place_value(Some("no")));
         assert!(in_place_value(Some("1")));
         assert!(in_place_value(Some("on")));
         assert!(in_place_value(Some(" ON ")));

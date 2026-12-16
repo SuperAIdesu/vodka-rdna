@@ -1090,18 +1090,18 @@ impl Late {
     }
 }
 
-/// `LARP_TEXEVENTS_DIRECT` (default off; `1`/`on`/`true`/`yes` enables): an
+/// `LARP_TEXEVENTS_DIRECT` (default on; `0`/`off`/`false`/`no` disables): an
 /// upload whose whole source is one contiguous range of safe cached unified
 /// memory is detiled directly from title memory into upload memory instead
-/// of first being copied into the thread-local host staging buffer. Off, or
-/// when the range is not safe (not cached UMA, lazy holes or scattered
-/// windows, not committed, several sparse runs), the existing staged read
-/// path is used unchanged.
+/// of first being copied into the thread-local host staging buffer. When the
+/// range is not safe (not cached UMA, lazy holes or scattered windows, not
+/// committed, several sparse runs), the existing staged read path is used
+/// unchanged.
 fn direct_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
+    !value
         .and_then(|v| v.to_str())
         .map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn direct_enabled() -> bool {
@@ -5750,13 +5750,13 @@ mod direct_upload_tests {
     use super::{direct_allowed, direct_flag_on};
 
     #[test]
-    fn direct_gate_defaults_off_and_only_truthy_values_enable_it() {
-        assert!(!direct_flag_on(None), "unset must default off");
-        for v in ["0", "off", "OFF", "false", "no", "", " 0 "] {
+    fn direct_gate_defaults_on_and_accepts_explicit_disable() {
+        assert!(direct_flag_on(None), "unset must default on");
+        for v in ["0", "off", "OFF", "false", "no", " 0 "] {
             assert!(!direct_flag_on(Some(OsStr::new(v))), "{v:?} must keep direct off");
         }
-        for v in ["1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
-            assert!(direct_flag_on(Some(OsStr::new(v))), "{v:?} must enable direct");
+        for v in ["", "1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
+            assert!(direct_flag_on(Some(OsStr::new(v))), "{v:?} must keep/enable direct");
         }
     }
 

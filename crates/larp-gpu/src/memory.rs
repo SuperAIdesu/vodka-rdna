@@ -95,13 +95,22 @@ fn stretched(n: usize) -> bool {
     n <= STRETCH_TOP && n + STRETCHES > STRETCH_TOP
 }
 
-/// Whether title memory is reached in place (opt-in, as in xmem).
+/// Whether title memory is reached in place (default on; `LARP_BVH_IN_PLACE`
+/// or `VICTORY_BVH_IN_PLACE` set to `0`/`off`/`false`/`no` disables).
 pub(crate) fn in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_BVH_IN_PLACE", "LARP_BVH_IN_PLACE"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|v| v == "1"))
+        let mut set = false;
+        for key in ["VICTORY_BVH_IN_PLACE", "LARP_BVH_IN_PLACE"] {
+            if let Ok(value) = std::env::var(key) {
+                set = true;
+                let v = value.trim().to_ascii_lowercase();
+                if !matches!(v.as_str(), "0" | "off" | "false" | "no") {
+                    return true;
+                }
+            }
+        }
+        !set
     })
 }
 

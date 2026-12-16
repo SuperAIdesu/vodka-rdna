@@ -3490,8 +3490,9 @@ pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
 }
 
 /// Whether a copy into a title texture also goes into the textures of the
-/// views placed over it before (`LARP_PLACED_COPIED=1`; off by default).
-/// Ported from Valhalla-xmem (`VICTORY_PLACED_COPIED`, commit 8f5937b).
+/// views placed over it before (`LARP_PLACED_COPIED`, default on;
+/// `0`/`off`/`false`/`no` disables). Ported from Valhalla-xmem
+/// (`VICTORY_PLACED_COPIED`, commit 8f5937b).
 pub(crate) fn placed_copied() -> bool {
     #[cfg(test)]
     match PLACED_COPIED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3501,12 +3502,11 @@ pub(crate) fn placed_copied() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PLACED_COPIED").is_ok_and(|v| {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
+        let on = !std::env::var("LARP_PLACED_COPIED").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
         });
         tracing::info!(on, "copies into title textures also go into views placed over them (LARP_PLACED_COPIED)");
         on

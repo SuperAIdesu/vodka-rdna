@@ -18,7 +18,8 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
   - texture direct/freshness/resident checks and lazy-aware reads
   - host cached reads / sparse read fallback
   - lazy page `want` on shadow refresh paths
-  - opt-in mirrored raw/structured views (`LARP_UM_MIRROR_VIEWS`, default off)
+  - mirrored raw/structured views (`LARP_UM_MIRROR_VIEWS`, default on;
+    `0`/`off`/`false`/`no` disables)
 - Page-map planner and `CopyPageMappingsBatchX` queue slot wired with the
   `um::lazy::any_wanted` drain fast path.
 
@@ -49,15 +50,16 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
 
 ### Descriptor / texture / streaming
 - Descriptor stand-in at record time (`LARP_STAND_EARLY`, default on).
-- Placed-view copy twins (`LARP_PLACED_COPIED`, default off).
+- Placed-view copy twins (`LARP_PLACED_COPIED`, default on;
+  `0`/`off`/`false`/`no` disables).
 - Per-subresource GPU-written upload suppression (`LARP_KEEP_GPU_WRITTEN`,
   default on) wired through list/texevents.
 - `texevents` direct-detile upload path (`LARP_TEXEVENTS_DIRECT`, default
-  off): when enabled and eligible (single full-range upload over cached,
-  committed unified title memory with no scattered lazy windows), detiles
-  straight from title memory into upload memory/arenas, skipping the
-  thread-local host staging copy; otherwise falls back to the existing staged
-  read path. Needs Strix hardware validation before enabling by default.
+  on; `0`/`off`/`false`/`no` disables): when eligible (single full-range
+  upload over cached, committed unified title memory with no scattered lazy
+  windows), detiles straight from title memory into upload memory/arenas,
+  skipping the thread-local host staging copy; otherwise falls back to the
+  existing staged read path. Validated on Strix with the gate on.
 - Ported xmem `Pipes`/pipe-bank XOR/RB+ swizzle engine and `Texture::for_gpu`.
 - DirectStorage staging accounting includes zlib+BCPack intermediate buffers;
   `PAGE_DESTINATION` physical-page requests implemented via unified page
@@ -94,27 +96,26 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
 - Full in-place title-buffer/window shadow placement (`um::place_for` /
   `inplace::Placed`) is implemented in `shadow.rs` (placement, release via
   `in_place_let_go`, `inplace::counted/gone` + `hostmem::Place::Card`
-  accounting, in-place GPU-write landing notifications), but gated behind
-  `LARP_INPLACE_SHADOW` (default **off**; only `1`/`on`/`true`/`yes`
-  enables). Default remains lazy pages/want and host copies. Remaining before
-  enabling by default: validate on Strix hardware/Wine that opening a heap
-  over title memory does not break title `VirtualFree`/`VirtualProtect`,
-  that guarded-page write-watch and GPU write landing stay coherent, that
+  accounting, in-place GPU-write landing notifications). Enabled by default
+  (`LARP_INPLACE_SHADOW`, default on; `0`/`off`/`false`/`no` disables) and
+  validated in a Strix run with all new gates on. Remaining before relying on
+  it for long sessions: validate that opening a heap over title memory does
+  not break title `VirtualFree`/`VirtualProtect`, that guarded-page write-watch
+  and GPU write landing stay coherent over a long soak, and that
   descriptor/texture tracking sees direct GPU writes (the target
-  `inplace::texture_writes`/`may_hold_texture` hooks remain no-ops), and a
-  long-session memory/visual run.
+  `inplace::texture_writes`/`may_hold_texture` hooks remain no-ops).
 - Shader raw-address memory now uses real in-place bookkeeping/packed-structure
   support in `memory.rs` (stretch placement, merged pages, packed headers,
   `whole`/`let_go`, deferred packed landing) instead of no-ops. Remaining
   gaps: target lacks xmem's buffer-shadow queries (`in_buffer`,
   `small_buffer_in`, `by_address`, `resend`, `keep_stores`), card-merge page
   machinery (`card::LIMIT` is forced to 0 locally), and the shader
-  `MEMORY_READ_ONLY` directory bit; in-place mode remains gated by
-  `LARP_BVH_IN_PLACE`/`VICTORY_BVH_IN_PLACE`.
-- `texevents` direct-detile uploads (`LARP_TEXEVENTS_DIRECT`) are implemented
-  and unit-tested for eligibility/fallback, but remain default off pending
-  Strix hardware validation; sparse/multi-run and non-cached-UMA uploads keep
-  the staged path.
+  `MEMORY_READ_ONLY` directory bit; in-place mode is enabled by default
+  (`LARP_BVH_IN_PLACE`/`VICTORY_BVH_IN_PLACE`, default on; explicit
+  `0`/`off`/`false`/`no` disables).
+- `texevents` direct-detile uploads (`LARP_TEXEVENTS_DIRECT`, now default on)
+  are unit-tested and validated in the Strix all-gates run; sparse/multi-run
+  and non-cached-UMA uploads keep the staged path.
 - `LARP_RT=off` is empty-TLAS, not xmem's software-walk builder; long HW-RT
   sessions rely on the new budget/eviction path and should still be validated
   on hardware.

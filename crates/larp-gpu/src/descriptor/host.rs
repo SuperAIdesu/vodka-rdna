@@ -2671,17 +2671,19 @@ pub(super) type Kept = Option<ID3D12Resource>;
 fn um_mirror_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_UM_MIRROR_VIEWS").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
-        )
+        !std::env::var("LARP_UM_MIRROR_VIEWS").ok().as_deref().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
     })
 }
 
 /// A raw/structured view of title memory made on the title's unified-memory
 /// mapping itself (`crate::um::mirror_at`), replacing the host-copy view
-/// when enabled (`LARP_UM_MIRROR_VIEWS=1`, off by default while the zero-copy
-/// view path is benched). Returns the mirror buffer, its raw view fields and
+/// when enabled (`LARP_UM_MIRROR_VIEWS`, default on; `0`/`off`/`false`/`no`
+/// disables and falls back to the host copy). Returns the mirror buffer, its raw view fields and
 /// the shift, or `None` to fall back to the host copy.
 fn um_mirror_buffer_view(
     shadow: &crate::shadow::Shadow,
