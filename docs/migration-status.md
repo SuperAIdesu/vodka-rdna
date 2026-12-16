@@ -52,12 +52,32 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
 - Placed-view copy twins (`LARP_PLACED_COPIED`, default off).
 - Per-subresource GPU-written upload suppression (`LARP_KEEP_GPU_WRITTEN`,
   default on) wired through list/texevents.
+- `texevents` direct-detile upload path (`LARP_TEXEVENTS_DIRECT`, default
+  off): when enabled and eligible (single full-range upload over cached,
+  committed unified title memory with no scattered lazy windows), detiles
+  straight from title memory into upload memory/arenas, skipping the
+  thread-local host staging copy; otherwise falls back to the existing staged
+  read path. Needs Strix hardware validation before enabling by default.
 - Ported xmem `Pipes`/pipe-bank XOR/RB+ swizzle engine and `Texture::for_gpu`.
 - DirectStorage staging accounting includes zlib+BCPack intermediate buffers;
   `PAGE_DESTINATION` physical-page requests implemented via unified page
   windows/bindings.
 - View heap keeps target 1M portable default (`LARP_UNCAPPED_VIEWS=1` opts
   into 2M); not blindly changed.
+
+### Launcher / Windows runtime pruning (Strix-only)
+- Launcher now defaults to the Strix `High` preset; dedicated-memory/VRAM
+  tier gating and hardware `maxPreset` locking were removed.
+- Removed launcher UI/config support for DLSS/NGX/Streamline/Reflex, XeSS,
+  MFG-Unlocker, Adrenalin version gating, NVIDIA shader profiles (`nvprofile`)
+  and Windows PC Setup checks/prompts. The Setup page is now an explicit
+  out-of-scope notice plus LarpCity save import.
+- Removed the NVIDIA/Intel/MFG runtime packages from the launcher Runtimes
+  manager and from `scripts/get-runtimes.ps1`; shaders, D3D12, FSR/FFX and
+  SDL3 remain.
+- `README.md` and `docs/strix-halo-setup.md` mark the Windows launcher, dGPU
+  features and Windows packaging out of scope; the Linux/Wine workflow remains
+  authoritative. Launcher locales were pruned of the removed vendor strings.
 
 ### Game / HLE / audio / PE / warm
 - Audio phone-call fix: Opus/PCM conversion, resampler, XMA2 carry/resume,
@@ -71,17 +91,38 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
 - Shell/Python Linux/Strix setup stack, patches, Strix defaults and docs.
 
 ## Known remaining architectural caveats
-- Full in-place title-buffer shadow placement (`um::place_for`) is not wired
-  into `shadow.rs`; lazy pages/want and host-copy paths are wired instead.
-- Shader raw-address memory still uses the existing copy/window model rather
-  than full in-place memory structs (`memory.rs` shims are no-ops).
-- `texevents` uploads still stage via host buffers (no direct-detile upload
-  fast path yet).
+- Full in-place title-buffer/window shadow placement (`um::place_for` /
+  `inplace::Placed`) is implemented in `shadow.rs` (placement, release via
+  `in_place_let_go`, `inplace::counted/gone` + `hostmem::Place::Card`
+  accounting, in-place GPU-write landing notifications), but gated behind
+  `LARP_INPLACE_SHADOW` (default **off**; only `1`/`on`/`true`/`yes`
+  enables). Default remains lazy pages/want and host copies. Remaining before
+  enabling by default: validate on Strix hardware/Wine that opening a heap
+  over title memory does not break title `VirtualFree`/`VirtualProtect`,
+  that guarded-page write-watch and GPU write landing stay coherent, that
+  descriptor/texture tracking sees direct GPU writes (the target
+  `inplace::texture_writes`/`may_hold_texture` hooks remain no-ops), and a
+  long-session memory/visual run.
+- Shader raw-address memory now uses real in-place bookkeeping/packed-structure
+  support in `memory.rs` (stretch placement, merged pages, packed headers,
+  `whole`/`let_go`, deferred packed landing) instead of no-ops. Remaining
+  gaps: target lacks xmem's buffer-shadow queries (`in_buffer`,
+  `small_buffer_in`, `by_address`, `resend`, `keep_stores`), card-merge page
+  machinery (`card::LIMIT` is forced to 0 locally), and the shader
+  `MEMORY_READ_ONLY` directory bit; in-place mode remains gated by
+  `LARP_BVH_IN_PLACE`/`VICTORY_BVH_IN_PLACE`.
+- `texevents` direct-detile uploads (`LARP_TEXEVENTS_DIRECT`) are implemented
+  and unit-tested for eligibility/fallback, but remain default off pending
+  Strix hardware validation; sparse/multi-run and non-cached-UMA uploads keep
+  the staged path.
 - `LARP_RT=off` is empty-TLAS, not xmem's software-walk builder; long HW-RT
   sessions rely on the new budget/eviction path and should still be validated
   on hardware.
-- Strix hardware/Wine end-to-end and long-session memory/visual validation is
-  still owed.
+- Strix hardware validation has covered a clean boot to the 3D world at
+  3440x1440 with FSR Quality, SDL3 controller detection and ultrawide
+  rendering. Remaining: hardware validation of the default-off gates above,
+  a long open-world/streaming soak, HW-RT long-session soak, and paired
+  quantitative comparison against the previous xmem build.
 
 ## Verification done
 - `cargo xwin check --tests --workspace --target x86_64-pc-windows-msvc` with
@@ -89,3 +130,15 @@ Strix Halo unified-memory path onto the newer vodka-rdna/larp tree.
 - `cargo xwin build -p larp --bins`: passes.
 - `cargo test -p larp-formats -p larp-pe -p larp-pipeline`: 62 passed, 3 ignored benchmarks.
 - Shell scripts `bash -n` and Python `py_compile`: clean.
+- Strix validation run (tested via `distrobox arch-dev`, Wine 11.23, patched
+  RADV/vkd3d): booted to the world at 3440x1440 with FSR Quality and the
+  ultrawide patches, detected an 8Bitdo controller through SDL3, sustained
+  ~30-38 fps in-world, and exited cleanly with no exceptions or device
+  removal. Fixed lazy-page VEH handler registration/materialization exposed
+  by this run.
+- Strix launcher pruning pass: `git diff --check`, stale-reference grep over
+  `launcher/` and `scripts/`, Node TypeScript syntax checks (`node
+  --experimental-strip-types --check`) and `rustfmt --edition 2024 --emit
+  stdout` parse checks. Full launcher `cargo check` was attempted but blocked
+  by missing host/cross tools (`dbus-1` on Linux host, `llvm-ar`/`lib.exe`
+  for the Windows target) rather than source errors.

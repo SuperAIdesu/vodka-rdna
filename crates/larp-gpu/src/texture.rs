@@ -1073,6 +1073,23 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
     true
 }
 
+/// Whether title memory `[at, at + len)` may be detiled straight into
+/// upload memory without first being copied through a host staging buffer:
+/// cached unified memory with no scattered lazy windows or holes, and every
+/// byte currently committed and readable. This is the target's equivalent of
+/// the xmem cached-UMA `tex_fresh`/`tex_direct`/`committed` freshness check,
+/// used by `crate::texevents` when `LARP_TEXEVENTS_DIRECT` is enabled.
+pub(crate) fn direct_detile_ready(at: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let start = at as usize;
+    let windowed = crate::um::lazy::linear(start, len).is_some();
+    crate::um::tex_fresh()
+        && crate::um::tex_direct(start, len, windowed)
+        && committed(at, len)
+}
+
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {

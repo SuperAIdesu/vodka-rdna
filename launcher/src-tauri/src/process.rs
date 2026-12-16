@@ -22,7 +22,6 @@ use crate::{
 pub enum Kind {
     Play,
     Shaders,
-    Profile,
 }
 
 impl Kind {
@@ -30,7 +29,6 @@ impl Kind {
         match self {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
-            Self::Profile => "NVIDIA Shader Profile",
         }
     }
 }
@@ -72,28 +70,6 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     command
-}
-
-fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
-
-#[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        ps_single_quote(&exe.to_string_lossy()),
-        ps_single_quote(&root.to_string_lossy()),
-    );
-    command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .status()
-        .is_ok_and(|s| s.success() || s.code() == Some(3))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
-    false
 }
 
 /// Pulls the latest replacement shaders from OG VODKA (`skuza-oss/vodka`) into
@@ -172,125 +148,9 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
         ""
     };
     output.note(&format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
+        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Remove foreign files from shader-replace to clean it.",
         audit.foreign_files.len(),
     ));
-}
-
-/// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
-/// indicates the profile needs administrator privileges to be created/updated.
-fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let is_nvidia = crate::hardware::detect()
-        .gpu
-        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
-    if !is_nvidia || !exe.is_file() {
-        return;
-    }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
-        return;
-    };
-    if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
-        } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
-        }
-    }
-}
-
-pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
-    config::validate_path("larpExe", exe)?;
-    Ok(exe
-        .parent()
-        .context("The LARP executable needs a parent directory")?
-        .to_owned())
-}
-
-/// Whether Intel's XeSS frame generation is the generator for this launch:
-/// asked for by name, or the generator left on Auto where there is no DLSS
-/// frame generation (no Streamline) and Intel's frame generation and latency
-/// libraries are in `xess_dir`. FSR's frame generation trails the shadow and
-/// rear of a driven vehicle where XeSS's does not.
-fn xess_generates(generator: Option<&str>, streamline: bool, xess_dir: &Path) -> bool {
-    match generator {
-        Some("xess") => true,
-        None | Some("default") | Some("") => {
-            !streamline && xess_dir.join("libxess_fg.dll").is_file() && xess_dir.join("libxell.dll").is_file()
-        }
-        _ => false,
-    }
-}
-
-fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
-    [root.join(subdir), game_dir.join("bin").join(subdir)]
-        .into_iter()
-        .find(|dir| dir.join(marker).is_file())
-}
-
-fn resolve_mfg_unlocker(
-    root: &Path,
-    game_dir: &Path,
-    launch: &config::LaunchOptions,
-    streamline_present: bool,
-) -> Result<Option<PathBuf>> {
-    if !launch.use_mfg_unlocker || !streamline_present {
-        return Ok(None);
-    }
-    if !launch.mfg_unlocker.as_os_str().is_empty() {
-        config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
-        return Ok(Some(launch.mfg_unlocker.clone()));
-    }
-    Ok([
-        root.join("mfg").join("MFGUnlocker.dll"),
-        game_dir.join("bin").join("mfg").join("MFGUnlocker.dll"),
-    ]
-    .into_iter()
-    .find(|file| file.is_file()))
-}
-
-/// The MFG Unlocker's overlay settings, beside the working directory.
-const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
-
-/// `text` (an `RTX40MFG-UI.ini`) with `[Overlay] FirstLaunchMenuShown=1`, so
-/// the unlocker does not open its menu over the game on the first start, or
-/// `None` when it already says so. Users still open it with its hotkey.
-fn mfg_menu_marked_seen(text: &str) -> Option<String> {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let mut section = String::new();
-    let mut overlay_end = None;
-    for (i, line) in lines.iter_mut().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            section = trimmed.to_ascii_lowercase();
-            continue;
-        }
-        if section == "[overlay]" {
-            overlay_end = Some(i + 1);
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
-                    if value.trim() == "1" {
-                        return None;
-                    }
-                    *line = "FirstLaunchMenuShown=1".to_owned();
-                    return Some(lines.join("\r\n") + "\r\n");
-                }
-            }
-        }
-    }
-    match overlay_end.or_else(|| lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[overlay]")).map(|i| i + 1)) {
-        Some(at) => lines.insert(at, "FirstLaunchMenuShown=1".to_owned()),
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[Overlay]".to_owned());
-            lines.push("FirstLaunchMenuShown=1".to_owned());
-        }
-    }
-    Some(lines.join("\r\n") + "\r\n")
 }
 
 fn overlay_theme_env(theme: &config::Theme) -> String {
@@ -317,18 +177,10 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
-    "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
-    "LARP_XESS_PATH",
-    "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
     "LARP_OVERLAY_LANG",
-    "LARP_XESS_FG",
-    "LARP_MFG_UNLOCKER",
-    "LARP_DLSS_PRESET",
-    "LARP_DLSS_INT8",
-    "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
@@ -401,10 +253,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Ok(data) = config::data_dir(&paths.data_dir) {
         child.env("LARP_CRASH_LOG", data.join("7952987A").join("crashes.log"));
     }
-    if kind == Kind::Profile {
-        return Ok(child);
-    }
-
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
@@ -465,8 +313,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LARP_DATA_DIR", data);
-    let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
-        .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
         root,
         &paths.game_dir,
@@ -474,18 +320,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         "amd_fidelityfx_loader_dx12.dll",
     )
     .unwrap_or_else(|| root.join("fsr"));
-    let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
-        .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
-        .unwrap_or_else(|| root.join("xess"));
-    let streamline_dir =
-        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
-    child
-        .env("LARP_DLSS_PATH", dlss_dir)
-        .env("LARP_FSR_PATH", fsr_dir)
-        .env("LARP_XESS_PATH", &xess_dir);
-    if let Some(ref dir) = streamline_dir {
-        child.env("LARP_STREAMLINE_DIR", dir);
-    }
+    child.env("LARP_FSR_PATH", fsr_dir);
     let bindings_file = if let Some(configured) = configured_bindings {
         Some(configured)
     } else {
@@ -516,49 +351,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     let launch = &config.launch;
-    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
-    let xess_fg_mult = if xess_generates(
-        saved_settings.get("frame_generator").map(String::as_str),
-        streamline_dir.is_some(),
-        &xess_dir,
-    ) {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some(mult) = xess_fg_mult {
-        child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
-    {
-        child.env("LARP_MFG_UNLOCKER", mfg);
-        // VODKA already configures the unlocker: keep its first-launch menu closed.
-        let ini = root.join(MFG_UI_INI);
-        let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
-            if let Err(error) = fs::write(&ini, seen) {
-                eprintln!("could not write {}: {error}", ini.display());
-            }
-        }
-    }
     if launch.resolution != DEFAULT {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
         child.env(resolution.env.unwrap(), &launch.resolution);
-    }
-    if launch.dlss_preset != DEFAULT {
-        child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
-    }
-    if launch.dlss_int8 != "off" {
-        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
-            .unwrap_or_else(|| root.join("dlss-int8"));
-        child
-            .env("LARP_DLSS_INT8", &launch.dlss_int8)
-            .env("LARP_DLSS_INT8_DIR", dir);
     }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
@@ -794,31 +589,13 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
-        if matches!(kind, Kind::Play | Kind::Shaders) {
-            let hw = crate::hardware::detect();
-            if hw.vendor_id == Some(0x1002) && !hw.amd_driver_ok {
-                let detected = hw
-                    .amd_driver
-                    .as_deref()
-                    .map(|v| format!("Adrenalin {v}"))
-                    .unwrap_or_else(|| "unknown version".to_owned());
-                anyhow::bail!(
-                    "AMD Adrenalin {} or newer is required to launch (detected: {detected}). Please update your AMD graphics driver first.",
-                    hw.min_amd_driver
-                );
-            }
-            if kind == Kind::Play && !config.launch.graphics_override {
-                let max_tier = crate::presets::Tier::from_id(hw.max_preset)
-                    .unwrap_or(crate::presets::Tier::Low);
-                let tier = crate::presets::resolve_tier(
-                    &config.launch.graphics_preset,
-                    max_tier,
-                    false,
-                );
+        if matches!(kind, Kind::Play | Kind::Shaders) && kind == Kind::Play {
+            if !config.launch.graphics_override {
+                let tier = crate::presets::resolve_tier(&config.launch.graphics_preset, false);
                 crate::presets::apply_to_launch(tier, &mut config.launch);
                 let enforced = crate::presets::enforced_settings(tier);
                 settings::save(&config.paths.data_dir, &enforced)?;
-            } else if kind == Kind::Play {
+            } else {
                 settings::save(&config.paths.data_dir, &changes)?;
             }
         }
@@ -863,19 +640,14 @@ impl Runner {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             let hw = crate::hardware::detect();
-            let vram = hw
-                .vram_bytes
-                .map(|b| format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
-                .unwrap_or_else(|| "?".into());
             output.log_only(&format!(
                 "==================== SESSION START (unix={unix_now}) ====================\n\
                  launcher: {} (build {})\n\
-                 hardware: gpu={} (VRAM {}) | cores={} | os={}\n\
-                 options: console={} res={} diag={} async_compute={} lazy_pipelines={} workers={} weather_fix={} mfg={}",
+                 hardware: gpu={} | cores={} | os={}\n\
+                 options: console={} res={} diag={} async_compute={} lazy_pipelines={} workers={} weather_fix={}",
                 env!("CARGO_PKG_VERSION"),
                 env!("VODKA_BUILD_ID"),
                 hw.gpu.as_deref().unwrap_or("unknown"),
-                vram,
                 hw.logical_cores,
                 hw.os,
                 config.launch.console,
@@ -885,7 +657,6 @@ impl Runner {
                 config.launch.lazy_pipelines,
                 config.launch.subrender_workers,
                 config.launch.weather_fix,
-                config.launch.use_mfg_unlocker,
             ));
             output.note(format!(
                 "{} • {}",
@@ -955,9 +726,6 @@ impl Runner {
                         "Shader translation finished in compatibility mode".into()
                     }
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
-                        "NVIDIA shader profile needs no changes".into()
-                    }
                     Ok(report) => {
                         output.status.failed = true;
                         let exit_summary = match report.exit.code() {
@@ -976,11 +744,7 @@ impl Runner {
                             output.log_only(&crash_tail);
                             output.log_only("--- end crashes.log tail ---");
                         }
-                        if kind == Kind::Profile && report.exit.code() == Some(2) {
-                            "NVIDIA shader profile requires administrator rights".into()
-                        } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
-                        }
+                        diagnose_exit(kind, &report, &root, &config.paths.data_dir)
                     }
                     Err(error) => {
                         output.status.failed = true;
@@ -1014,7 +778,6 @@ impl Runner {
                 sync_latest_og_shaders(config, root, output)?;
                 ensure!(!self.active.lock().unwrap().cancelled, "Operation canceled");
                 warn_foreign_shaders(config, root, output);
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
                 let update_recompile = recompile_marker.is_file();
                 if update_recompile || first_start_prepare(root, &config.paths.cache_dir) {
                     self.prepare_before_play(
@@ -1038,22 +801,8 @@ impl Runner {
                     first.arg("--jobs").arg(workers.to_string());
                 }
             }
-            Kind::Profile => {
-                first.arg("nvprofile");
-            }
         };
         let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
-        if kind == Kind::Profile
-            && report.exit.code() == Some(2)
-            && !self.active.lock().unwrap().cancelled
-        {
-            output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let mut recheck = prepare_command(config, root, kind)?;
-                recheck.arg("nvprofile");
-                return self.execute(recheck, output, false);
-            }
-        }
         if kind == Kind::Shaders
             && !report.exit.success()
             && report.unknown_prepare
@@ -1158,8 +907,6 @@ impl Runner {
                     let _ = window.minimize();
                 }
             }
-        } else if output.status.kind == Kind::Profile {
-            output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
@@ -1363,8 +1110,6 @@ fn device_lost(code: Option<i32>) -> bool {
 /// Crash-adaptive start after port-gellhorn's idea (624ae4b).
 fn apply_safe_start(child: &mut Command) {
     child
-        .env_remove("LARP_XESS_FG")
-        .env_remove("LARP_MFG_UNLOCKER")
         .env("LARP_FRAME_GENERATION", "off")
         .env("LARP_ANTI_LAG", "off");
 }
@@ -1410,7 +1155,7 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
 /// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
-/// 101, which must not be reported as a VRAM, pagefile or GPU problem.
+/// 101, which must not be reported as a memory, pagefile or GPU problem.
 fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     let code = code.map(|raw| format!(" ({:#010x})", raw as u32)).unwrap_or_default();
     let mut at: String = panic.chars().take(160).collect();
@@ -1433,7 +1178,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         || lower.contains("paging file is too small")
         || lower.contains("llvm error: out of memory")
     {
-        return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
+        return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set the Windows pagefile to System Managed (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
     }
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
@@ -1444,19 +1189,17 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
-            } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("larp-image-") {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                "Crash (0xC0000005 access violation): Try turning Frame Generation off, ensure the Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
             }
         }
         0x887A_0005 | 0x887A_0006 => {
             "GPU Driver Reset / Device Removed (0x887A0005/6): A known AMD issue we are working on: start the game again (compiled shaders are kept). Turn frame generation off, keep the AMD driver up to date, and on 8 GB cards use Series S and close browsers/overlays. Please send crashes.log and the newest boot-*.err in a GitHub issue.".into()
         }
         0xC000_0409 => {
-            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set vodka.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            "Out of GPU memory / pagefile or wrong GPU selected (0xC0000409): select the AMD/Strix GPU, use the Series S preset, and ensure the Windows/Wine pagefile or commit limit is large enough.".into()
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -1475,14 +1218,14 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RTX 20-series / RX 6000-series or newer).".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RDNA 2 / RX 6000-series or newer).".into()
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
 }
 
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
-/// component (driver, Streamline, frame generation). VODKA's crash line names
+/// component (driver, upscaler, frame generation). VODKA's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
 fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let lower = crash_tail.to_ascii_lowercase();
@@ -1513,8 +1256,8 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         "Direct3D 12 could not start: the D3D12 folder beside vodka.exe holds another version of the Agility SDK (0x887E0003). Open Runtimes, select Direct3D 12 Agility SDK and reinstall it (or delete the D3D12 folder and press Install All). Also set vodka.exe to the high-performance GPU in Windows Graphics Settings and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
-    } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
-        "It came from frame generation: turn Frame Generation off and update your GPU driver."
+    } else if lower.contains("amd_fidelityfx") {
+        "It came from the FSR/FFX path: turn Frame Generation off and update the GPU driver."
     } else {
         "Update your AMD driver, try with Frame Generation off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
     };
@@ -1525,23 +1268,6 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn auto_generator_is_xess_where_its_files_are_and_streamline_is_not() {
-        let dir = std::env::temp_dir().join(format!("larp-xess-auto-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        assert!(xess_generates(Some("xess"), true, &dir));
-        assert!(!xess_generates(None, false, &dir), "no XeSS files");
-        fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
-        fs::write(dir.join("libxell.dll"), b"").unwrap();
-        assert!(xess_generates(None, false, &dir));
-        assert!(xess_generates(Some("default"), false, &dir));
-        assert!(!xess_generates(None, true, &dir), "Streamline there: DLSS");
-        assert!(!xess_generates(Some("fsr"), false, &dir));
-        assert!(!xess_generates(Some("dlss"), false, &dir));
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
@@ -1582,11 +1308,11 @@ mod tests {
     fn shader_prepare_crashes_get_their_own_advice() {
         let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
         assert!(message.contains("Prepare Shaders again"), "{message}");
-        assert!(!message.contains("MFG"), "{message}");
+        assert!(!message.contains("frame generation"), "{message}");
     }
 
     #[test]
-    fn panics_are_not_reported_as_vram_problems() {
+    fn panics_are_not_reported_as_memory_problems() {
         let text = diagnose_panic(
             Kind::Shaders,
             Some(101),
@@ -1594,7 +1320,7 @@ mod tests {
         );
         assert!(text.contains("internal VODKA error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
-        assert!(!text.contains("VRAM"));
+        assert!(!text.contains("memory"));
     }
 
     #[test]
@@ -1623,94 +1349,6 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
-    }
-
-    #[test]
-    fn play_sets_dlss_int8_environment_only_when_enabled() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        config::write_test_title(&game, b"exe");
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("vodka.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert!(child.get_envs().all(|(key, value)| {
-            !key.to_string_lossy().starts_with("LARP_DLSS_INT8") || value.is_none()
-        }));
-
-        config.launch.dlss_int8 = "m-int8".into();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert_eq!(
-            env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
-            Some(std::ffi::OsStr::new("m-int8"))
-        );
-        assert_eq!(
-            env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
-            Some(runtime.as_os_str())
-        );
-    }
-
-    #[test]
-    fn mfg_first_launch_menu_is_marked_seen() {
-        assert_eq!(mfg_menu_marked_seen("").unwrap(), "[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
-        assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\nLayoutScale=1.5\n[Diagnostics]\nLogging=0\n").unwrap(),
-            "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n[Diagnostics]\r\nLogging=0\r\n"
-        );
-        assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\r\nFirstLaunchMenuShown=0\r\n").unwrap(),
-            "[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
-        );
-        assert_eq!(mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\n"), None);
-        assert_eq!(
-            mfg_menu_marked_seen("[Diagnostics]\nLogging=0").unwrap(),
-            "[Diagnostics]\r\nLogging=0\r\n\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
-        );
-    }
-
-    #[test]
-    fn mfg_unlocker_auto_resolves_and_requires_streamline() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("bin");
-        let game = temp.path().join("game");
-        let mfg = root.join("mfg").join("MFGUnlocker.dll");
-        fs::create_dir_all(mfg.parent().unwrap()).unwrap();
-        fs::write(&mfg, b"dll").unwrap();
-
-        let mut launch = config::LaunchOptions::default();
-        // Off by default on vodka-rdna (AMD); the rest of the test turns it on.
-        assert!(!launch.use_mfg_unlocker);
-        launch.use_mfg_unlocker = true;
-        assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
-            None
-        );
-        assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
-            Some(mfg.clone())
-        );
-
-        launch.use_mfg_unlocker = false;
-        assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
-            None
-        );
     }
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
@@ -1742,7 +1380,7 @@ mod tests {
     fn every_key_prepare_command_sets_is_managed() {
         let literals = prepare_command_literal_keys();
         // (a sanity check that the scan found the body: these are set on every launch)
-        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_FG", "LARP_XESS_PATH"] {
+        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_FSR_PATH"] {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {
@@ -1758,9 +1396,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
         config::write_test_title(&game, b"exe");
         let mut config = Config {
             paths: config::Paths {
@@ -1774,8 +1409,6 @@ mod tests {
         };
         let launch = &mut config.launch;
         launch.resolution = "1920x1080".into();
-        launch.dlss_preset = "k".into();
-        launch.dlss_int8 = "m-int8".into();
         launch.ultimate_edition = true;
         launch.allow_tearing = false;
         launch.ds_triggers = false;

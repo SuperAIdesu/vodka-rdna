@@ -1,25 +1,25 @@
 <#
 .SYNOPSIS
-Downloads and verifies the Windows x64 runtimes from their publishers.
+Downloads and verifies the Windows x64 runtimes used by the Strix/Linux-Wine
+workflow (shaders, Direct3D 12, FSR/FFX and SDL3) from their publishers.
+Vendor upscaler/frame-generation runtime downloads were removed from this
+Strix-only fork; only the AMD FidelityFX (FSR/FFX) and Wine prerequisites remain.
 .PARAMETER Destination
 Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
-Runtimes to install. Defaults to Shaders, D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
+Runtimes to install. Defaults to Shaders, D3D12, FSR, and SDL3.
 Shaders pulls the latest replacement shaders from OG VODKA's latest release on GitHub
 (skuza-oss/vodka), verifying vodka-win64.zip against SHA256SUMS.txt.
-Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
-.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
-.EXAMPLE
-.\scripts\get-runtimes.ps1 -Components DLSSRR,DLSSINT8
+.\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Destination F:\Games\larp-60fps -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$Destination = (Join-Path $PSScriptRoot '..'),
-    [ValidateSet('Shaders', 'D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3')]
-    [string[]]$Components = @('Shaders', 'D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
+    [ValidateSet('Shaders', 'D3D12', 'FSR', 'SDL3')]
+    [string[]]$Components = @('Shaders', 'D3D12', 'FSR', 'SDL3'),
     [switch]$Help
 )
 
@@ -36,7 +36,6 @@ function New-RuntimeFile {
     @{ Name = $Name; Sha256 = $Sha256; Source = $Source }
 }
 
-$dlss = 'https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689'
 $fsr = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX'
 $shaderPack = Join-Path $PSScriptRoot 'shader-pack.sha256'
 $shaderFiles = @(if (Test-Path -LiteralPath $shaderPack -PathType Leaf) {
@@ -68,70 +67,6 @@ $runtimes = @{
             (New-RuntimeFile 'LICENSE-CODE.txt' '903DF5512F7D02609FED0C780A9B704F5A3EEB6E4D84EBE42A29845C81899A3C')
         )
     }
-    DLSS = @{
-        Label = 'NVIDIA DLSS 310.9.16'
-        Folder = 'dlss'
-        Signer = 'NVIDIA Corporation'
-        Base = $dlss
-        Files = @(
-            (New-RuntimeFile 'nvngx_dlss.dll' 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E' 'lib/Windows_x86_64/rel/nvngx_dlss.dll')
-            (New-RuntimeFile 'LICENSE.txt' 'D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0')
-        )
-    }
-    DLSSRR = @{
-        Label = 'NVIDIA DLSS Ray Reconstruction 310.9.16'
-        Folder = 'dlss'
-        Signer = 'NVIDIA Corporation'
-        Base = "$dlss/lib/Windows_x86_64/rel"
-        Files = @(
-            (New-RuntimeFile 'nvngx_dlssd.dll' 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee')
-        )
-    }
-    DLSSINT8 = @{
-        Label = 'DLSS INT8 Accelerator 0.4.3-bugfix2'
-        Folder = 'dlss-int8'
-        Archive = 'https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip'
-        ArchiveSha256 = '032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860'
-        Files = @(
-            (New-RuntimeFile 'dlssg_sm86.dll' '898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56' 'version.dll')
-            (New-RuntimeFile 'dlssg_sm86/backend/sm86_backend.dll' '2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb')
-            (New-RuntimeFile 'dlssg_sm86/kernels/fg_kernels.dll' '1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3')
-            (New-RuntimeFile 'dlssg_sm86/runtime/nvngx_dlssg.dll' 'cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72')
-            (New-RuntimeFile 'dlssg_sm86/sr/nvngx_dlss.dll' '858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2')
-            (New-RuntimeFile 'dlssg_sm86/sr/sr_kernels.dll' 'da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c')
-            (New-RuntimeFile 'dlssg_sm86/rr/nvngx_dlssd.dll' '8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf')
-            (New-RuntimeFile 'dlssg_sm86/rr/rr_kernels.dll' '66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a')
-            (New-RuntimeFile 'THIRD_PARTY_NOTICES.txt' '4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9')
-        )
-    }
-    Streamline = @{
-        Label = 'NVIDIA Streamline 2.14.16'
-        Folder = 'streamline'
-        Signer = 'NVIDIA Corporation'
-        Archive = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
-        ArchiveSha256 = '32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B'
-        Files = @(
-            (New-RuntimeFile 'sl.interposer.dll' 'B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF' 'bin/x64/sl.interposer.dll')
-            (New-RuntimeFile 'sl.common.dll' '38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75' 'bin/x64/sl.common.dll')
-            (New-RuntimeFile 'sl.dlss_g.dll' '3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F' 'bin/x64/sl.dlss_g.dll')
-            (New-RuntimeFile 'sl.reflex.dll' '443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122' 'bin/x64/sl.reflex.dll')
-            (New-RuntimeFile 'sl.pcl.dll' '5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770' 'bin/x64/sl.pcl.dll')
-            (New-RuntimeFile 'nvngx_dlssg.dll' '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7' 'bin/x64/nvngx_dlssg.dll')
-            (New-RuntimeFile 'license.txt' '7B6F23E7D6F3AD6292F9308D2B42CDC3D82AE4E9B2ABB55F230279D83BEDD43D')
-            (New-RuntimeFile '3rd-party-licenses.md' 'CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA')
-            (New-RuntimeFile 'nvngx_dlss.license.txt' '3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294' 'bin/x64/nvngx_dlss.license.txt')
-            (New-RuntimeFile 'reflex.license.txt' 'EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE' 'bin/x64/reflex.license.txt')
-        )
-    }
-    MFG = @{
-        Label = 'Universal MFG-Unlocker 1.7.3 (dashdogy/MFG-Unlocker)'
-        Folder = 'mfg'
-        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
-        ArchiveSha256 = '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
-        Files = @(
-            (New-RuntimeFile 'MFGUnlocker.dll' 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C')
-        )
-    }
     FSR = @{
         Label = 'AMD FidelityFX SDK 2.4.0'
         Folder = 'fsr'
@@ -142,19 +77,6 @@ $runtimes = @{
             (New-RuntimeFile 'amd_fidelityfx_upscaler_dx12.dll' 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE' 'signedbin/amd_fidelityfx_upscaler_dx12.dll')
             (New-RuntimeFile 'amd_fidelityfx_framegeneration_dx12.dll' 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6' 'signedbin/amd_fidelityfx_framegeneration_dx12.dll')
             (New-RuntimeFile 'LICENSE.md' '32357259B965D6A8001E9E508BA60EDA6034027C5923A7D226FFBAFF813C2BFB' 'docs/license.md')
-        )
-    }
-    XeSS = @{
-        Label = 'Intel XeSS SDK 3.0.2'
-        Folder = 'xess'
-        Signer = 'Intel Corporation'
-        Archive = 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip'
-        ArchiveSha256 = '88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990'
-        Files = @(
-            (New-RuntimeFile 'libxess.dll' '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7' 'bin/libxess.dll')
-            (New-RuntimeFile 'libxess_fg.dll' 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27' 'bin/libxess_fg.dll')
-            (New-RuntimeFile 'libxell.dll' 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7' 'bin/libxell.dll')
-            (New-RuntimeFile 'LICENSE.txt' '784BE42C39A4A4D03CF85D88E15E59D75828FCA773CE45B8DBFFFBD7EAF208DF' 'LICENSE.txt')
         )
     }
     SDL3 = @{

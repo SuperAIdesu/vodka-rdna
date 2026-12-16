@@ -1090,6 +1090,67 @@ impl Late {
     }
 }
 
+/// `LARP_TEXEVENTS_DIRECT` (default off; `1`/`on`/`true`/`yes` enables): an
+/// upload whose whole source is one contiguous range of safe cached unified
+/// memory is detiled directly from title memory into upload memory instead
+/// of first being copied into the thread-local host staging buffer. Off, or
+/// when the range is not safe (not cached UMA, lazy holes or scattered
+/// windows, not committed, several sparse runs), the existing staged read
+/// path is used unchanged.
+fn direct_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = direct_flag_on(std::env::var_os("LARP_TEXEVENTS_DIRECT").as_deref());
+        tracing::info!(on, "texture events: direct detile from unified title memory (LARP_TEXEVENTS_DIRECT)");
+        on
+    })
+}
+
+/// Whether an upload of `size` bytes whose material is `runs` may detile
+/// straight from title memory: the gate is on, the runs are one full range
+/// from 0 (no sparse slices or gaps to synthesize), and `ready` reports the
+/// range directly readable (cached, committed unified memory).
+fn direct_allowed(gate: bool, size: usize, runs: &[(u64, u64)], ready: bool) -> bool {
+    gate && ready && size > 0 && matches!(runs, [(0, len)] if *len == size as u64)
+}
+
+/// The title-memory address to detile directly from, if safe; `None` falls
+/// back to [`with_runs`]'s host staging copy.
+fn direct_source(address: u64, size: usize, runs: &[(u64, u64)]) -> Option<*const u8> {
+    if !direct_enabled() || size == 0 || !matches!(runs, [(0, len)] if *len == size as u64) {
+        return None;
+    }
+    let at = address as *const u8;
+    direct_allowed(true, size, runs, crate::texture::direct_detile_ready(at, size)).then_some(at)
+}
+
+/// Calls `f` with `size` bytes from `address` of which `runs` are material:
+/// directly from title memory when [`direct_source`] allows it (no staging
+/// copy), else through [`with_runs`]'s thread-local staging read. Returns the
+/// staged read's missing bytes (0 on the direct path).
+fn with_upload_bytes<R>(
+    address: u64,
+    size: usize,
+    runs: &[(u64, u64)],
+    reader: Reader,
+    f: impl FnOnce(&[u8]) -> R,
+) -> (R, u64) {
+    if let Some(at) = direct_source(address, size, runs) {
+        // SAFETY: `direct_detile_ready` established `[at, at + size)` is
+        // committed, cached unified memory that can be read directly.
+        let bytes = unsafe { std::slice::from_raw_parts(at, size) };
+        return (f(bytes), 0);
+    }
+    with_runs(address, size, runs, reader, f)
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -1158,7 +1219,7 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    let (detiled, _missing) = with_upload_bytes(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
@@ -3952,7 +4013,7 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+    let ((), _missing) = with_upload_bytes(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
@@ -5679,6 +5740,40 @@ mod arena_tests {
             seen[super::texevent_shard_for(0x1000_0000 + i * 0x1_0000, 4)] = true;
         }
         assert_eq!(seen, [true; 4]);
+    }
+}
+
+#[cfg(test)]
+mod direct_upload_tests {
+    use std::ffi::OsStr;
+
+    use super::{direct_allowed, direct_flag_on};
+
+    #[test]
+    fn direct_gate_defaults_off_and_only_truthy_values_enable_it() {
+        assert!(!direct_flag_on(None), "unset must default off");
+        for v in ["0", "off", "OFF", "false", "no", "", " 0 "] {
+            assert!(!direct_flag_on(Some(OsStr::new(v))), "{v:?} must keep direct off");
+        }
+        for v in ["1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
+            assert!(direct_flag_on(Some(OsStr::new(v))), "{v:?} must enable direct");
+        }
+    }
+
+    #[test]
+    fn direct_upload_needs_gate_full_run_and_ready_memory() {
+        let full = [(0u64, 64u64)];
+        assert!(direct_allowed(true, 64, &full, true));
+        // Gate off (the default) keeps the existing host staging path.
+        assert!(!direct_allowed(false, 64, &full, true));
+        // Unsupported/refused ranges fall back to staging.
+        assert!(!direct_allowed(true, 64, &full, false), "unreadable/unsupported memory falls back");
+        assert!(!direct_allowed(true, 0, &[(0, 0)], true), "empty upload falls back");
+        // Sparse or partial runs and size mismatches fall back.
+        assert!(!direct_allowed(true, 64, &[(0, 32), (32, 32)], true), "split runs stay staged");
+        assert!(!direct_allowed(true, 64, &[(16, 64)], true), "nonzero offset stays staged");
+        assert!(!direct_allowed(true, 64, &[(0, 32)], true), "short run stays staged");
+        assert!(!direct_allowed(true, 32, &[(0, 64)], true), "oversized run stays staged");
     }
 }
 

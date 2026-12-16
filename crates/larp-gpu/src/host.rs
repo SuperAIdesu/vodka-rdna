@@ -3962,6 +3962,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// Ranges shaders write directly in title memory through in-place
+    /// shadows: (copy, address, bytes). Already in title memory; the
+    /// submission's landing notifies what watches it.
+    placed_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4083,6 +4087,7 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            placed_writes,
             textures,
             writes,
             backs,
@@ -4110,6 +4115,7 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        placed_writes.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -4711,6 +4717,9 @@ impl Touch {
                         }
                         _ => {}
                     }
+                }
+                for (shadow, address, len) in &deferred.placed_writes {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
@@ -6469,7 +6478,7 @@ fn relay_hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -6819,6 +6828,10 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                 add(shadow, *address, *len);
             }
         }
+        // Ranges shaders write directly into title memory (in-place shadows).
+        for (shadow, address, len) in &list.deferred().placed_writes {
+            add(shadow, *address, *len);
+        }
         // What the list's card copies write ([`copy_late`]).
         if list.has_dirty(DIRTY_CARD_DECLARED) {
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -6866,6 +6879,27 @@ fn read_backs(list: &HostList) {
     }
 }
 
+/// After the card ran what declared `back`: the ranges shaders wrote
+/// directly into title memory through in-place shadows are already there;
+/// tell what watches title memory that they changed.
+fn placed_landed_back(back: &[Declared]) {
+    let mut ranges = Vec::new();
+    for (shadow, declared) in back {
+        if shadow.in_place() {
+            ranges.extend(declared.iter().copied());
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    join_ranges(&mut ranges, []);
+    for (at, end) in ranges {
+        if end > at {
+            crate::shadow::placed_wrote(at, end - at);
+        }
+    }
+}
+
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
@@ -6879,8 +6913,8 @@ fn hand_back(back: &[Declared]) {
     // (the snapshot does not hold it).
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
-            // Done before (`Host::card_back`).
+        if shadow.carded() || shadow.in_place() {
+            // Done before (`Host::card_back`), or in title memory already.
             continue;
         }
         let mut sorted = declared.clone();
@@ -9599,6 +9633,7 @@ impl Host {
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                    placed_landed_back(&flight.back);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -11205,6 +11240,7 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         hand_back(&back);
+        placed_landed_back(&back);
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -12478,6 +12514,7 @@ impl HostList {
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
+                && deferred.placed_writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty())
             {
@@ -12750,6 +12787,29 @@ impl HostList {
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
+    }
+
+    /// Shaders of the list write `[address, address + len)` directly in
+    /// title memory through an in-place shadow: the bytes are already there,
+    /// and the submission's landing reports the range to what watches title
+    /// memory (`crate::shadow::placed_wrote`).
+    pub(crate) fn defer_placed_write(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        if crate::um::lazy::touches(address, len) {
+            crate::um::lazy::want(address, len);
+        }
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 62);
+        if deferred.refreshed.insert(key) {
+            deferred.placed_writes.push((shadow.clone(), address, len));
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go

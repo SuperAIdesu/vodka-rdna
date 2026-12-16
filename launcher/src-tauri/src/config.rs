@@ -100,8 +100,6 @@ pub struct LaunchOptions {
     pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
-    pub dlss_preset: String,
-    pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
@@ -122,8 +120,6 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
-    pub use_mfg_unlocker: bool,
-    pub mfg_unlocker: PathBuf,
     pub diagnostic_mode: bool,
     #[serde(default)]
     pub graphics_preset: String,
@@ -144,8 +140,6 @@ impl Default for LaunchOptions {
             kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
-            dlss_preset: DEFAULT.into(),
-            dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
@@ -166,8 +160,6 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: false,
-            mfg_unlocker: PathBuf::new(),
             diagnostic_mode: false,
             graphics_preset: String::new(),
             graphics_override: false,
@@ -369,12 +361,9 @@ impl Config {
                 Ok(config)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A first start: apply the highest graphics preset unlocked by the PC's VRAM and RAM.
+                // A first start: apply the Strix-oriented default preset.
                 let mut config = Self::initial(base);
-                let hw = crate::hardware::detect();
-                let tier = crate::presets::Tier::from_id(hw.max_preset)
-                    .unwrap_or(crate::presets::Tier::Low);
-                crate::presets::apply_to_launch(tier, &mut config.launch);
+                crate::presets::apply_to_launch(crate::presets::default_tier(), &mut config.launch);
                 Ok(config)
             }
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
@@ -412,26 +401,6 @@ impl Config {
                             .any(|choice| choice.text == options.resolution)
                 }),
             "Choose a supported resolution"
-        );
-        ensure!(
-            matches!(
-                options.dlss_preset.as_str(),
-                "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
-            ),
-            "Choose a supported DLSS preset"
-        );
-        ensure!(
-            matches!(
-                options.dlss_int8.as_str(),
-                "off"
-                    | "auto-precision"
-                    | "auto-performance"
-                    | "m-int8"
-                    | "m-perf"
-                    | "l-int8"
-                    | "l-perf"
-            ),
-            "Choose a supported DLSS INT8 mode"
         );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -493,11 +462,7 @@ impl Config {
             "LARP_DATA_DIR",
             "LARP_CACHE_DIR",
             "LARP_SHADER_REPLACE",
-            "LARP_MFG_UNLOCKER",
-            "LARP_DLSS_PATH",
             "LARP_FSR_PATH",
-            "LARP_XESS_PATH",
-            "LARP_STREAMLINE_DIR",
             "LARP_MNK_BINDINGS",
         ];
         let mut seen_upper = std::collections::HashSet::with_capacity(options.custom_env.len());
@@ -625,15 +590,14 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                 "Select a shader replacement folder"
             );
         }
-        "bindings" | "mfgUnlocker" => {
-            let ext = if key == "bindings" { "ini" } else { "dll" };
+        "bindings" => {
             ensure!(
                 path.as_os_str().is_empty()
                     || (absolute(path)?.is_file()
                         && path
                             .extension()
-                            .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
-                "Select an existing .{ext} file"
+                            .is_some_and(|given| given.eq_ignore_ascii_case("ini"))),
+                "Select an existing .ini file"
             );
         }
         _ => anyhow::bail!("Unknown path field"),
@@ -671,30 +635,6 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dlss_int8_defaults_to_off_and_validates_modes() {
-        let mut config: Config =
-            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
-        assert_eq!(config.launch.dlss_int8, "off");
-        for mode in [
-            "off",
-            "auto-precision",
-            "auto-performance",
-            "m-int8",
-            "m-perf",
-            "l-int8",
-            "l-perf",
-        ] {
-            config.launch.dlss_int8 = mode.into();
-            config.validate().unwrap();
-        }
-        config.launch.dlss_int8 = "unsupported".into();
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "Choose a supported DLSS INT8 mode"
-        );
-    }
 
     #[test]
     fn migrates_legacy_rt_off_to_hardware() {

@@ -1,5 +1,9 @@
 # Strix Halo Linux/Wine setup (vodka-rdna)
 
+> This Linux/Wine workflow is the authoritative setup for the Strix branch. The
+> legacy Windows Tauri launcher, dGPU vendor features and Windows PC Setup
+> automation are out of scope; see `docs/migration-status.md`.
+
 Linux integration for the Strix Halo APU (Ryzen AI Max+ / Radeon 8060S,
 unified memory) using the patched RADV, vkd3d-proton and Wine flow carried
 over from the xmem tree. Nothing game-derived is written inside the checkout:

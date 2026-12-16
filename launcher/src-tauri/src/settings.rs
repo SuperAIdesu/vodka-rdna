@@ -270,7 +270,7 @@ mod tests {
         let text = "[picture]\nframe_warp = on ; local experiment\n";
         assert!(definitions().iter().all(|d| d.key != "frame_warp"));
         assert!(!parse(text).contains_key("frame_warp"));
-        let changes = Values::from([("reflex".into(), "on".into())]);
+        let changes = Values::from([("anti_lag".into(), "on".into())]);
         assert!(rewrite(text, &changes).unwrap().contains("frame_warp = on ; local experiment"));
         assert!(rewrite(text, &Values::from([("frame_warp".into(), "on".into())])).is_err());
     }

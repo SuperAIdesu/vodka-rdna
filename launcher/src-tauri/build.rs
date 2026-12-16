@@ -3,7 +3,7 @@ use std::{env, fs, path::PathBuf};
 /// The replacement shaders are not in this repository: the launcher downloads
 /// VODKA v0.5.5's compiled ones from VODKA's own release and checks each file
 /// against scripts/shader-pack.sha256 (`<sha256>  <name>` lines). From that
-/// list: the names PC Setup expects in shader-replace/, and the runtime
+/// list: the names the launcher expects in shader-replace/, and the runtime
 /// package's members.
 fn emit_shipped_shaders() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

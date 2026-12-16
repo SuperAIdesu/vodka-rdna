@@ -5,47 +5,28 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[VODKA](https://github.com/skuza-oss/vodka) made to run on **AMD Radeon cards**. VODKA is skuza's fast fork of `larp`, the Xbox Series compatibility layer, and it supports NVIDIA only: on AMD it crashes while compiling shaders. This fork fixes that. It runs the Xbox Series version of the game on a Windows PC from **your own copy**.
+[VODKA](https://github.com/skuza-oss/vodka) made to run on **AMD Radeon cards**. VODKA is skuza's fast fork of `larp`, the Xbox Series compatibility layer. This tree is the **Strix Halo / Linux-Wine fork**: the supported workflow is Linux + patched RADV + vkd3d-proton + Wine, driven by the Strix scripts and `valhalla/launcher/valhalla.py`.
 
 > **This repository contains no game files, game code, game assets, saves, caches, or proprietary SDK binaries.** You need your own copy of the game. The project is independent of the game's developer and publisher, and of VODKA's author.
 
-## Status
+## Strix Halo scope (authoritative)
 
-**Early, and tested on one card.** On an RX 7900 XTX (RDNA 3) the game starts, compiles all of its shaders, loads into the world and renders correctly, and ran for seven minutes without a fault.
+The Linux/Wine workflow is the authoritative path on this branch:
 
-- Not tested on any other card. RX 6000 and RX 9000 cards may need more work.
-- The very first start, while pipelines were still being made as the world appeared, once ended with the driver resetting the card (`0x887A0006`). Starts after that ran clean. If it happens to you, start it again.
-- The release has VODKA's launcher (`vodka-launcher.exe`), set to update only from this fork's releases, and `play.ps1` for starting from the command line: see [Quick start](#quick-start).
-- Based on VODKA v0.6.1.
+- Setup and runtime prerequisites: [`docs/strix-halo-setup.md`](docs/strix-halo-setup.md)
+- Architecture, memory model and current state: [`docs/strix-halo.md`](docs/strix-halo.md)
+- Migration status: [`docs/migration-status.md`](docs/migration-status.md)
+- Linux launcher/scripts: `setup.sh`, `run.sh`, `env.sh`, `valhalla/`
 
-## Quick start
+**Out of scope on this branch:** the Windows Tauri launcher's dGPU-era features (vendor driver gating, vendor upscalers/frame generation, Windows PC Setup automation and dedicated-memory presets), Windows `play.ps1`/`vodka-launcher.exe` as the primary UX, and Windows-only release packaging. Those files remain only as legacy/optional Wine-side helpers; use the Linux/Wine scripts and documentation above. FSR/FFX remains supported.
 
-1. **Download** `vodka-rdna-win64.zip` from the [newest release](https://github.com/VGLALALA/vodka-rdna/releases) and extract it to a folder of its own, outside your game folder. To check the download, compare `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` with `SHA256SUMS.txt` from the same release.
-2. **Update your AMD driver** (Adrenalin) if it is old.
-3. **Start `vodka-launcher.exe`**, point it to your game folder, let it fetch the runtimes, and press **Play**. Use FSR, not the DLSS options. Or, from the command line instead: **open PowerShell in the extracted folder** (Shift + right-click the folder, "Open PowerShell window here") and run, with your own game folder:
+## Legacy Windows quick start (reference only)
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\play.ps1 -Game 'D:\Games\YourGameFolder'
-   ```
+The original Windows/AMD release flow still exists in this tree for reference: `scripts/get-runtimes.ps1`, `scripts/play.ps1`, the Tauri launcher under `launcher/`, and `scripts/build-release.ps1`. On the Strix branch the launcher has been pruned to FSR/FFX and the Linux/Wine prerequisites; vendor upscaler/frame-generation downloads and PC Setup checks are disabled and should not be expected to work. Prefer the Linux/Wine setup above.
 
-   The game folder is the one that holds `MicrosoftGame.config` and the executable it names. It is remembered, so later starts need only `.\play.ps1`.
-4. **The first start**
-   - It downloads VODKA's replacement shaders from [VODKA's own v0.6.1 release](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1), and Microsoft's Direct3D 12 runtime and AMD FidelityFX from their publishers (`get-runtimes.ps1`, which checks each file against a pinned SHA-256; the launcher does the same on its Runtimes page). This repository and its releases hold no shaders.
-   - The release's `play.ps1` and the launcher keep the shaders in `shader-replace` beside `vodka.exe`.
-   - Then the game window opens and compiles shaders and pipelines at the start screen. That took about 10 minutes on a Ryzen 7 9800X3D; expect up to 25. Press A (or Enter) at the start screen; the game goes on when the compiling is done.
-   - If the game closes during this first start, run `play.ps1` again. What was compiled is kept, and later starts take under a minute.
+For a portable legacy Windows build, `vodka-win64.zip`/`vodka-rdna-win64.zip` and `SHA256SUMS.txt` are built by `scripts/build-release.ps1`; the release's `play.ps1` uses `scripts/get-runtimes.ps1` for Shaders, D3D12, FSR and SDL3 only.
 
-**Options** of `play.ps1`:
-
-| Option | Meaning |
-| --- | --- |
-| `-Console series-s` | The Series S profile: less card memory, for cards with 8 GB. Default `series-x`. |
-| `-Resolution 2560x1440` | The output size. Default: the game's own (4K on Series X). |
-| `-FrameRate 60` | The frame rate cap. Default 60. |
-
-Upscaling, frame generation and the other settings are in the in-game **F10** menu and in `settings.ini` (see the guide below). On AMD use FSR; the DLSS options need an NVIDIA card. The launcher and `play.ps1` share one place for saves and settings, `%APPDATA%\app.vglalala.vodka-rdna\data` (or a `data` folder beside the game's exe, if there is one), and for caches, `%APPDATA%\app.vglalala.vodka-rdna\cache`.
-
-**If something goes wrong**, open an [issue](https://github.com/VGLALALA/vodka-rdna/issues) with your card, driver version and `crashes.log` from the title's folder in that `data` folder.
+**If something goes wrong on Linux/Wine**, open an [issue](https://github.com/VGLALALA/vodka-rdna/issues) with your GPU, kernel/Mesa/Wine versions and the relevant log from the Strix run.
 
 ## Community
 
@@ -91,39 +72,20 @@ For hangs inside indirect mesh draws (seen on RX 7900 XT), set `$env:LARP_GUARD_
 
 ## Requirements
 
-- **An AMD Radeon card** with Direct3D 12, Shader Model 6.6 and hardware ray tracing. Tested on an RX 7900 XTX only. On NVIDIA, use [VODKA](https://github.com/skuza-oss/vodka) itself.
-- Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2.
-- Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable, and AMD FidelityFX for FSR.
+- **Strix Halo (RDNA 3.5) APU/iGPU** with unified memory, using the Linux/Wine stack documented in [`docs/strix-halo-setup.md`](docs/strix-halo-setup.md) (patched RADV, vkd3d-proton, Wine, SDL3, DXC wrapper).
+- An x86-64-v3 CPU with AVX2.
+- Microsoft Direct3D 12 Agility SDK 1.620.2 and AMD FidelityFX for FSR/FFX beside the executable.
 - Your own copy of the Xbox Series version of the game.
 
-## Using it (from vodka's guide)
+Legacy Windows/dGPU notes below are historical and out of scope for the Strix branch.
 
-For starting the game, see [Quick start](#quick-start) above. The guide below is VODKA's own: file names such as `vodka-win64.zip` are VODKA's release's (here `vodka-rdna-win64.zip`), and the launcher updates from vodka-rdna's releases, not VODKA's. The NVIDIA parts (DLSS, Streamline, MFG-Unlocker, Reflex) do nothing on an AMD card; use FSR.
+## Using it
 
-For a per-user Windows installation, download `VODKA-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash using `Get-FileHash -Algorithm SHA256 .\VODKA-Setup.exe` before running it. Choose a dedicated VODKA folder.
+The authoritative setup and launch instructions are [`docs/strix-halo-setup.md`](docs/strix-halo-setup.md). Use the Linux scripts (`setup.sh`, `run.sh`, `env.sh`, `valhalla/`).
 
-For a portable installation, download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
+### Legacy Windows launcher / command line (out of scope)
 
-### GUI launcher
-
-Keep `vodka-launcher.exe` beside `vodka.exe` and open it. Point it to your game folder, install the verified runtimes (including NVIDIA Streamline and built-in **MFG-Unlocker** for RTX 20/30/40 DLSS Frame Generation), customize your theme in **Settings → Game & Paths** (synced live to the in-game `F9` performance HUD, `F10` menu, and Compiling Pipelines banner via `LARP_OVERLAY_THEME`), remap controls in **Settings → Keybinds**, adjust your quick graphics settings on the Play screen, and hit **Play**. Settings auto-save directly to `settings.ini` and the launcher config, and the launcher automatically checks GitHub Releases for SHA-256-verified updates. The launcher uses Microsoft Edge WebView2.
-
-### Command line
-
-Open PowerShell in the extracted folder. This example downloads VODKA's replacement shaders (into `shader-replace`; `vodka.exe` needs them), the Direct3D runtime, DLSS, Streamline, MFG-Unlocker (for RTX 20/30/40 DLSS Frame Generation), FidelityFX, and SDL3. Use `-Components D3D12` for the Direct3D runtime alone. The downloader verifies pinned SHA-256 digests and saves upstream license terms beside them.
-
-```powershell
-.\scripts\get-runtimes.ps1 -Components Shaders,D3D12,DLSS,Streamline,MFG,FSR,SDL3
-$env:LARP_DLSS_PATH = Join-Path $PWD.Path 'dlss'
-$env:LARP_STREAMLINE_DIR = Join-Path $PWD.Path 'streamline'
-$env:LARP_MFG_UNLOCKER = Join-Path $PWD.Path 'mfg\MFGUnlocker.dll'
-$env:LARP_FSR_PATH = Join-Path $PWD.Path 'fsr'
-$env:LARP_RESOLUTION = '1920x1080'
-$env:LARP_FRAME_RATE = '60'
-.\vodka.exe run 'F:\Games\Xbox Series Title\title.exe' --execute --console series-s
-```
-
-Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
+The Tauri launcher (`launcher/`) and Windows helper scripts (`scripts/play.ps1`, `scripts/get-runtimes.ps1`, `scripts/vodka-launcher`) are legacy Wine-side helpers on this branch. Vendor-specific launcher features and Windows PC Setup checks are disabled; FSR/FFX, shaders, D3D12 and SDL3 remain. The launcher can still be used for FSR/FFX settings and LarpCity save import when running the Windows binary under Wine, but it is not the supported Strix workflow.
 
 ### Selecting the FSR frame generation provider
 
@@ -137,21 +99,11 @@ If the minimap or text distorts when the camera moves at 3840×2160, try `$env:L
 
 This option reserves an additional 64 MiB for the title's back buffers at 3840×2160, plus the presenter's copy of the overlay. It stays active for the session even if you toggle FG off. Unset the variable and restart to restore the stock layout. Other output sizes keep their existing layout.
 
-### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
+### Upscaler and frame generation on Strix
 
-On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:
+Use **FSR/FFX** for both upscaling and frame generation. The Strix branch intentionally keeps only FSR/FFX; vendor upscalers, Reflex and frame-generation unlockers are removed from the launcher and runtime downloader.
 
-```ini
-upscaler = dlss
-upscaler_mode = quality
-frame_generator = dlss
-frame_generation = 2x
-reflex = on
-```
-
-`upscaler_mode` takes `native` (DLAA: full resolution, Series X only), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
-
-FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
+`upscaler_mode` takes `native` (full-resolution AA, Series X only), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`. FSR frame generation is 2× (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
 ### Optional frame pacing
 
@@ -159,9 +111,9 @@ Set `$env:LARP_EVEN_PACING = '1'` before starting the game to try steadier frame
 
 The default is off. Remove the variable and restart to compare against the original timing.
 
-### PC Setup
+### PC Setup (out of scope)
 
-The launcher's **PC Setup** page (opened once on first start) checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
+The Windows-era **PC Setup** page (driver version, dedicated-memory presets, shader-cache driver profile, GPU scheduling, pagefile/Defender automation) is disabled on the Strix branch and no longer opens or prompts on first start. Use the Linux/Wine setup guide and scripts instead. LarpCity save import remains available on the Setup page.
 
 ### Mods
 
@@ -283,21 +235,16 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
-| `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 
 ## Build from source
 
-Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. The packaging script looks for DXC in `DXC`, the Windows Kits, the Vulkan SDK under `C:\VulkanSDK`, and PATH, in that order. Set `DXC` explicitly if you need a specific compiler version.
+For the authoritative Strix/Linux-Wine build and setup, follow [`docs/strix-halo-setup.md`](docs/strix-halo-setup.md) and use `setup.sh`/`run.sh`. The Rust workspace builds on Linux with the patched toolchain/wrappers described there.
 
-```powershell
-.\scripts\build-release.ps1
-```
+### Legacy Windows packaging (out of scope)
 
-The script builds `vodka.exe` with `-C target-cpu=x86-64-v3`, and writes `dist\vodka-rdna-win64`, its ZIP, and `dist\SHA256SUMS.txt`. The replacement shaders are not part of it: `scripts\shader-pack.sha256` lists VODKA v0.6.1's, which the launcher and `play.ps1` download. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
-
-For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager bundles the launcher as `vodka-launcher.exe` when available.
+The Windows packaging/launcher scripts (`scripts/build-release.ps1`, `scripts/play.ps1`, `scripts/vodka-setup.nsi`, `launcher/`) remain for reference/Wine use but are not part of the supported Strix workflow. Their previous vendor downloader and dGPU feature set has been pruned; only FSR/FFX and Wine prerequisites are retained.
 
 ## License and credits
 
@@ -311,8 +258,8 @@ vodka-rdna is licensed under **GPL-3.0-or-later**, as VODKA is. Third-party sour
 - **larp (CNF build)** and its contributors provided the direct source base for this fork.
 - **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 - **VI-Ultrawide**, by outcome, provides ultrawide and any-resolution support with a scaled HUD (v0.1.9, built in as `crates/larp-ultrawide`). [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide).
-- **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
-- **OceanDrive**, by SpaYco and contributors (GPL-3.0), provided async depth-tested geometry / depth-only / shadow / quad-mask PSO compilation, slow PSO stall diagnostics, Series S native TAAU upscaler fallback, and automatic NVIDIA shader-heap profile setup. [OceanDrive](https://oceanport.site/SpaYco/OceanDrive).
+- **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`) was an upstream Windows/dGPU integration; it is no longer downloaded or used by the Strix branch. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
+- **OceanDrive**, by SpaYco and contributors (GPL-3.0), provided async depth-tested geometry / depth-only / shadow / quad-mask PSO compilation, slow PSO stall diagnostics, and Series S native TAAU upscaler fallback. [OceanDrive](https://oceanport.site/SpaYco/OceanDrive).
 - **Upstream `larpcity/larp`** contributors (GPL-3.0-or-later) provided dozens of ported CPU/GPU/DXR/shader/correctness improvements integrated across `v0.3.0`–`v0.4.0` (including `#930`, `#1017`, `#1092`, `#1127`, `#1140`, `#1400`, `#1403`, `#1418`, `#1432`, `#1436`, `#1437`, `#1444`, `#1447`, `#1459`, `#1465`, `#1477`, `#1526`, `#1549`, `#1585`, `#1640`, `#1679`, `#1684`, `#1700`, `#1712`, `#1713`, `#1716`, `#1717`, `#1719`, `#1735`, `#1755`, `#1769`, `#1774`, `#1818`, `#1820`, `#1837`, `#1860`, `#1864`, `#1874`, `#1965`, `#2458`, `#3096`, `#3121`, `#3145`, `#3251`, `#3531`). [larpcity/larp](https://github.com/larpcity/larp).
 - **GIMZZY** (`GimzzyLarpSrcV3.0.0`, GPL-3.0-or-later) provided the audio crackling fix suite (MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL`, x86_64 MXCSR FTZ+DAZ denormal flushing, 60 ms XMA decoded-ahead lead buffer, pooled XMA/Opus buffers, non-blocking refill, 50 ms dry-hold), RAM/VRAM leak & settle-hitch cures (`drivercache` NVIDIA DXCache working-set trimmer, `sweepfree`, `cardwait`, placed-view shape ring & descriptor normalization), GPU overlap/RT improvements (`sendprep`, `placeline`, `cullfirst`, `LARP_RT_FAST_TRACE`), and `larp-shader` passes (`meshexact`, `interphigh`, `f16native`).
 - **DropItLikeItsHot** (`RicerBoy/DropItLikeItsHot`, GPL-3.0-or-later), **MiniXS** (`Androtim/MiniXS`, GPL-3.0-or-later), and **Boxon** (`CaullenOmdahl/Boxon`, GPL-3.0-or-later) provided `LARP_FILLED_LEVELS` (`#764`), the `descriptor::remake` / `with_host_or_pending` fixes (`#469`/`#471`), 64-way address-striped `watch.rs` + 4 KiB dirty tracking + 2 MiB `cold_skip` + hybrid `frame.rs` spin-sleep + dynamic MMCSS `"Games"` worker boost (`MiniXS #482`).

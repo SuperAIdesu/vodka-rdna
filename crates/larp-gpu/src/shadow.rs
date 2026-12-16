@@ -167,6 +167,10 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// In place over title memory (`crate::inplace`, `LARP_INPLACE_SHADOW=1`):
+    /// the heap opened on title memory and the bytes from the placed buffer's
+    /// first byte to the title memory's first.
+    in_place: Option<(ID3D12Heap, u64)>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -322,6 +326,28 @@ fn switch_on(name: &str) -> bool {
         std::env::var(name).ok().as_deref().map(str::trim),
         Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
     )
+}
+
+fn in_place_value(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(value) => {
+            value == "1"
+                || value.eq_ignore_ascii_case("on")
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    }
+}
+
+/// `LARP_INPLACE_SHADOW=1` (opt-in, default off): title buffers and windows
+/// whose bytes lie in unified memory are placed over title memory itself
+/// (`crate::um::place_for`) instead of copied, so shaders read and write the
+/// title's bytes directly. Off until validated on Strix hardware; the default
+/// remains the lazy-want/copy path.
+pub(crate) fn in_place_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| in_place_value(std::env::var("LARP_INPLACE_SHADOW").ok().as_deref()))
 }
 
 /// Whether shader write declarations leave out GPU-read-only sub-ranges
@@ -481,6 +507,34 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
         out.push((cursor, end));
     }
     Some(out)
+}
+
+/// A shader write declaration of `[address, address + len)` was clipped to
+/// its GPU-writable parts: said for the 1st, 2nd, 4th.. time, with the
+/// clipped bytes.
+fn note_gpu_ro_clip(address: u64, len: u64, clipped: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            declared = format_args!("{address:#x}..{:#x}", address + len),
+            clipped,
+            "shader write declaration clipped GPU-read-only bytes (LARP_GPU_RO_SKIP)"
+        );
+    }
+}
+
+/// A shader write declaration overlapped a GPU-read-only range while
+/// `LARP_GPU_RO_CHECK` kept today's tracking on it: said (rate-limited).
+fn warn_gpu_ro_write(address: u64, len: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            declared = format_args!("{address:#x}..{:#x}", address + len),
+            "LARP_GPU_RO_CHECK: shader write declared inside a GPU-read-only range"
+        );
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -2108,6 +2162,12 @@ impl Drop for Shadow {
         if self.pieces {
             return;
         }
+        // Never counted with the copies or in card memory (`Shadow::placed`);
+        // `um::place_for` counted it in `crate::inplace`.
+        if self.in_place.is_some() {
+            crate::inplace::gone(self.window, self.len);
+            return;
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         let window = self.window;
@@ -2398,9 +2458,14 @@ impl Shadow {
         self.window
     }
 
+    /// Whether it is no copy but title memory in place (`crate::inplace`).
+    pub(crate) fn in_place(&self) -> bool {
+        self.in_place.is_some()
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        address - self.start + self.in_place.as_ref().map_or(0, |place| place.1)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2567,8 +2632,29 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            in_place: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
+    }
+
+    /// Title memory `[start, start + len)` in place: `placed` is a buffer
+    /// over it in a heap opened on it. Shaped as a copy so that everything
+    /// that binds, views or keeps a copy works on it unchanged; what copies
+    /// does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]). `um::place_for`
+    /// already counted it in `crate::inplace`; its drop takes it off again.
+    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+        crate::host::name(&placed.buffer, || {
+            format!("title memory {start:#x}+{len:#x} in place")
+        });
+        let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
+        // Not a copy: not counted with them, and nothing asks what the
+        // title wrote there.
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.in_place = Some((placed.heap, placed.bias));
+        shadow
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -2606,6 +2692,7 @@ impl Shadow {
             && !self.pieces
             && !self.window
             && self.card.is_none()
+            && self.in_place.is_none()
     }
 
     /// The host copy of `[start, start + len)`, memory the GPU owns
@@ -2885,6 +2972,35 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        if self.in_place.is_some() {
+            // In place they write title memory itself: nothing is copied
+            // back, and the list notes the range for what watches title
+            // memory (notified when the submission lands).
+            let len = len.min(self.left(address));
+            if len == 0 {
+                return;
+            }
+            if gpu_ro_skip()
+                && let Some(ranges) = writable_subranges(address, len)
+            {
+                if gpu_ro_check() {
+                    if overlaps_gpu_readonly(address, len) {
+                        warn_gpu_ro_write(address, len);
+                    }
+                    list.defer_placed_write(self, address as usize, len as usize);
+                    return;
+                }
+                let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+                GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
+                note_gpu_ro_clip(address, len, len - kept);
+                for (a, b) in ranges {
+                    list.defer_placed_write(self, a as usize, (b - a) as usize);
+                }
+                return;
+            }
+            list.defer_placed_write(self, address as usize, len as usize);
+            return;
+        }
         self.place.wrote();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
@@ -2935,7 +3051,7 @@ impl Shadow {
     /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
     /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
     pub(crate) fn closing(&self, address: usize, len: usize) {
-        if self.owned {
+        if self.owned || self.in_place.is_some() {
             return;
         }
         let range = (address, address + len);
@@ -2957,7 +3073,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.owned {
+        if self.owned || self.in_place.is_some() {
             return;
         }
         if self.mapped {
@@ -3066,8 +3182,9 @@ impl Shadow {
     /// differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Vec<(usize, usize)>) -> usize {
         let _zone = larp_tracy::zone!("what shaders wrote: copy back");
-        // (Memory the GPU owns has no declared ranges to put back.)
-        if self.owned {
+        // (Memory the GPU owns has no declared ranges to put back, and
+        // in-place memory was written in title memory itself.)
+        if self.owned || self.in_place.is_some() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -3138,6 +3255,9 @@ impl Shadow {
     /// (`crate::shadow::find_all`) by the thread that settles: counted as
     /// [`Shadow::copy_back_with`] counts it.
     pub(crate) fn relay_compared(&self, address: usize, len: usize) {
+        if self.in_place.is_some() {
+            return;
+        }
         let (from, to) = self.inside(address, len);
         self.compared(from, to);
     }
@@ -3156,6 +3276,9 @@ impl Shadow {
     /// never see each other half done. `now` and `title` are scratch
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+        if self.owned || self.in_place.is_some() {
+            return 0;
+        }
         let start = self.start as usize;
         if self.card.is_some() || self.owned || n == 0 || at + n > self.len as usize {
             return 0;
@@ -3217,6 +3340,9 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+        if self.in_place.is_some() {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
         let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
@@ -3269,6 +3395,9 @@ impl Shadow {
     /// it (whole 64 KiB pages: the title may have written other bytes of
     /// the page than the declared ones).
     pub(crate) fn stale_why(&self, address: usize, len: usize) -> Option<usize> {
+        if self.in_place.is_some() {
+            return None;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -3318,8 +3447,9 @@ impl Shadow {
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        // Memory the GPU owns: the title's bytes are never put in.
-        if from >= to || self.owned {
+        // Memory the GPU owns or in place: the title's bytes are never put
+        // in.
+        if from >= to || self.owned || self.in_place.is_some() {
             return false;
         }
         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
@@ -3441,8 +3571,9 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let _zone = larp_tracy::zone_fine!("mirror: bring a range up to date");
-        // Memory the GPU owns: the copy holds its bytes.
-        if self.owned {
+        // Memory the GPU owns: the copy holds its bytes. In place the card
+        // reads title memory itself.
+        if self.owned || self.in_place.is_some() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3909,7 +4040,7 @@ impl Shadow {
     /// Returns the ranges after joining, the bytes copied and the bytes
     /// left alone under shader writes.
     pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
-        if self.owned {
+        if self.owned || self.in_place.is_some() {
             return (0, 0, 0);
         }
         let ranges = self.cut(ranges);
@@ -4032,6 +4163,9 @@ impl Shadow {
     /// title memory: their guards opened together
     /// (`crate::watch::opening`).
     pub(crate) fn opening(&self, pieces: impl Iterator<Item = (usize, usize)>) {
+        if self.in_place.is_some() {
+            return;
+        }
         let start = self.start as usize;
         crate::watch::opening(pieces.map(|(at, n)| (start + at, n)));
     }
@@ -4928,6 +5062,61 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Title memory `[at, at + len)` is about to show something else or be
+/// given up: what is in place there (`crate::inplace`) is taken out of the
+/// tables, so that the next ask makes a copy or opens the memory anew, and
+/// goes when no list and no slot holds it any more. Returns how many.
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    let end = at.saturating_add(len);
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut changed: Vec<(u64, u64)> = Vec::new();
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .filter(|(key, shadow)| shadow.in_place() && key.0 + key.1 > at)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                changed.push((key.0, key.0 + key.1));
+                gone.push(shadow);
+            }
+        }
+    }
+    {
+        // As `lookup` finds a buffer: among the 256 that start below.
+        let mut map = buffers_mut();
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.in_place()) {
+                if let Some(shadow) = entry.shadow.take() {
+                    changed.push((key.0, entry.end));
+                    gone.push(shadow);
+                }
+            }
+        }
+    }
+    for (start, end) in changed {
+        crate::descriptor::stage::changed(start, end);
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    n
+}
+
+/// After the card ran a submission whose shaders wrote title memory directly
+/// through in-place shadows: tell what watches title memory that the bytes
+/// changed (guards, textures, final ranges). The bytes are already there.
+pub(crate) fn placed_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    crate::watch::our_write(at, len, || {});
+    crate::inplace::texture_write(at, len, "gpu");
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
@@ -5347,7 +5536,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && !shadow.in_place() && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -5355,6 +5544,20 @@ fn note_small(shadow: &Shadow) {
             SMALL[if shadow.card.is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Title memory `[start, start + len)` in place, when `LARP_INPLACE_SHADOW`
+/// is on and the range is not layer-owned/taken memory and unified memory can
+/// back it with a placed buffer. `None` lets the caller make a copy/zeros.
+fn in_place_for(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
+    if !in_place_wanted() {
+        return None;
+    }
+    let (at, bytes) = (start as usize, len.max(1) as usize);
+    if crate::regions::owned(at, bytes) || crate::regions::touches_taken(at, bytes) {
+        return None;
+    }
+    crate::um::place_for(start, len, window)
 }
 
 /// How [`lookup`] makes a title buffer's copy: decided under the table's
@@ -5502,7 +5705,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes, false)?),
             },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+            Plan::Mirrored => {
+                if !seen.taken && seen.object.is_none()
+                    && let Some(placed) = in_place_for(key.0, bytes, false)
+                {
+                    Arc::new(Shadow::placed(placed, key.0, bytes, false))
+                } else {
+                    Arc::new(mirrored(key.0, bytes, false)?)
+                }
+            }
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -5869,7 +6080,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             std::panic::Location::caller(),
         );
     }
-    let shadow = Arc::new(window_mirror(start, len, false)?);
+    let shadow = match in_place_for(start, len, true) {
+        Some(placed) => Arc::new(Shadow::placed(placed, start, len, true)),
+        None => Arc::new(window_mirror(start, len, false)?),
+    };
     #[cfg(feature = "diagnostics")]
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
@@ -6021,6 +6235,9 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 /// Build the replacement before swapping the table entry. New bindings
 /// refresh it normally; recorded lists retain the copy they bound.
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
+    if copy.in_place() {
+        return false;
+    }
     let (start, len) = copy.span();
     let replacement = if copy.window {
         if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
@@ -7066,5 +7283,30 @@ mod gpu_readonly_tests {
         );
         gpu_readonly_freed(base + 4 * MB, 8 * MB);
         assert!(!overlaps_gpu_readonly((base + 4 * MB) as u64, 8 * MB as u64));
+    }
+}
+
+
+#[cfg(test)]
+mod in_place_gate_tests {
+    use super::{in_place_let_go, in_place_value};
+
+    #[test]
+    fn in_place_shadow_gate_defaults_off_and_accepts_only_explicit_on() {
+        assert!(!in_place_value(None));
+        assert!(!in_place_value(Some("")));
+        assert!(!in_place_value(Some("0")));
+        assert!(!in_place_value(Some("off")));
+        assert!(!in_place_value(Some("false")));
+        assert!(in_place_value(Some("1")));
+        assert!(in_place_value(Some("on")));
+        assert!(in_place_value(Some(" ON ")));
+        assert!(in_place_value(Some("true")));
+        assert!(in_place_value(Some("yes")));
+    }
+
+    #[test]
+    fn in_place_let_go_is_empty_when_nothing_is_placed() {
+        assert_eq!(in_place_let_go(0x7ff0_0000_0000, 0x1000), 0);
     }
 }

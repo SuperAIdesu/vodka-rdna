@@ -1418,48 +1418,6 @@ dd {
   max-width: 220px;
 }
 
-/* Built-in MFG-Unlocker Inline Status Bar */
-.mfg-inline-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 12px 18px;
-  border-top: 1px solid var(--border);
-  background: var(--surface);
-  flex-wrap: wrap;
-}
-
-.mfg-inline-bar.is-missing {
-  border-left: 2px solid var(--accent);
-}
-
-.mfg-inline-info {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1;
-  font-size: 12.5px;
-  color: var(--fg);
-}
-
-.mfg-inline-info strong {
-  font-weight: 600;
-  margin-right: 7px;
-}
-
-.mfg-inline-sub {
-  color: var(--fg-muted);
-}
-
-.mfg-inline-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: none;
-}
-
 /* Bottom Facts Strip (Downhill Revived Inspired) */
 .facts-bar {
   display: flex;
@@ -1762,7 +1720,7 @@ dd {
   opacity: 0.72;
 }
 
-/* Calm Editorial Callout (DLSS Frame Gen + MFG-Unlocker) */
+/* Calm Editorial Callout */
 .callout {
   display: flex;
   align-items: center;

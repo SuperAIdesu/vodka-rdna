@@ -44,10 +44,10 @@ use windows::core::Interface;
 
 // Local compatibility helpers for subsystems the target crate does not
 // carry yet: keeping the in-place placement core usable without the texture
-// descriptor ledger or shadow in-place bookkeeping.
+// descriptor ledger.
 
-fn in_place_let_go(_at: u64, _len: u64) -> u64 {
-    0
+fn in_place_let_go(at: u64, len: u64) -> u64 {
+    crate::shadow::in_place_let_go(at, len)
 }
 
 fn texture_writes(_notices: Vec<(u64, u64)>, _writer: &'static str) {}
@@ -81,6 +81,12 @@ pub(crate) fn counted(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_add(1, Ordering::Relaxed);
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
+    // Account title memory exposed through placed buffers as card-side
+    // copies so the memory panel/account includes it. Paired as a heap of
+    // `bytes` with all of it taken, leaving the free-space accounting of
+    // other heaps unchanged.
+    crate::hostmem::heap_of_pieces(crate::hostmem::Place::Card, bytes);
+    crate::hostmem::piece(crate::hostmem::Pool::Copies, crate::hostmem::Place::Card, bytes);
 }
 
 /// What [`place_for`] gave is gone.
@@ -88,6 +94,8 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    crate::hostmem::piece_back(crate::hostmem::Pool::Copies, crate::hostmem::Place::Card, bytes);
+    crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, bytes);
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the

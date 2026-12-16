@@ -62,7 +62,7 @@ Section "Install" SecInstall
   SetOutPath "$INSTDIR"
 
   ; Copy only the release payload; never delete user-downloaded runtimes
-  ; (dlss, fsr, streamline, D3D12, xess, mfg, mods, bindings.ini) on upgrade.
+  ; (fsr, D3D12, mods, bindings.ini, shader-replace) on upgrade.
   File /r "${PAYLOAD}\*.*"
 
   ; Save install dir for future upgrades
