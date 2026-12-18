@@ -13,7 +13,7 @@ export type Language =
   | 'tr'
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
@@ -40,8 +40,6 @@ export interface LaunchOptions {
   keptMipsMb: number | null
   ultimateEdition: boolean
   viceCityPack: boolean
-  dlssPreset: string
-  dlssInt8: string
   rt: string
   mipBias: number | null
   subrenderWorkers: number
@@ -62,8 +60,6 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
-  useMfgUnlocker: boolean
-  mfgUnlocker: string
   diagnosticMode: boolean
   graphicsPreset: string
   graphicsOverride: boolean
@@ -133,8 +129,6 @@ export interface TierSpec {
   id: string
   label: string
   rank: number
-  minVramGb: number
-  minRamGb: number
   console: string
   resolution: string
   upscalerMode: string
@@ -181,12 +175,7 @@ export interface UpdateProgress {
 export interface Hardware {
   gpu: string | null
   vendorId: number | null
-  vramBytes: number | null
   ramBytes: number | null
-  amdDriver: string | null
-  amdDriverOk: boolean
-  minAmdDriver: string
-  maxPreset: string
   logicalCores: number
   os: string
 }
@@ -264,16 +253,6 @@ export interface BindingsPayload {
   path: string
   exists: boolean
   bindings: Bindings
-}
-
-export interface SetupCheck {
-  id: string
-  title: string
-  status: 'ok' | 'warn' | 'bad' | 'info'
-  detail: string
-  fix?: string | null
-  admin: boolean
-  reboot: boolean
 }
 
 export interface SaveSource {

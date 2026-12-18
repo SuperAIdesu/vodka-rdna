@@ -856,28 +856,6 @@ select:disabled {
   flex: none;
 }
 
-.mfg-inline-bar {
-  margin-top: 14px;
-  padding: 12px 14px 12px 16px;
-  border: 0;
-  border-radius: var(--r);
-  background: var(--raise);
-}
-
-.mfg-inline-bar.is-missing {
-  border: 0;
-  background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-
-.mfg-inline-info {
-  font-size: 13.5px;
-}
-
-.mfg-inline-info strong {
-  font-weight: 750;
-}
-
 /* live stats while the game runs */
 .live-panel {
   display: grid;

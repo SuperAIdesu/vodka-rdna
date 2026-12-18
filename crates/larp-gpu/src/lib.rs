@@ -29,7 +29,9 @@ mod byteviews;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;
+mod compilemem;
 mod made;
+mod memguard;
 mod heaps;
 mod sparse;
 pub mod cardmem;
@@ -95,6 +97,10 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+#[cfg(windows)]
+mod inplace;
+#[cfg(windows)]
+pub mod um;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -155,6 +161,32 @@ pub use host::{
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+/// In-place section/page view tracking, used by xmem's physical pages
+/// (DirectStorage page windows and `page_shown_at`); `title_memory_view`
+/// above remains the runtime view alias registry.
+pub use inplace::{
+    page_shown_at, title_memory_freeing, title_memory_section, title_memory_section_gone,
+    title_memory_view as title_memory_physical_view,
+};
+/// Target's in-place view registry is separate from `titleviews`; its
+/// cleanup helper is crate-private, so expose the minimal bridge xmem needs
+/// when a mapping is replaced.
+pub fn title_memory_physical_gone(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    crate::inplace::views_gone(at, len);
+    crate::inplace::title_memory_freeing(at, len);
+}
+/// Notify consumers after the runtime/storage wrote title memory
+/// (reference watch name; target watch exposes the pieces crate-internally).
+pub fn stream_completed(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let _writing = crate::watch::writing(at, len);
+    crate::inplace::texture_write(at, len, "storage");
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
@@ -215,10 +247,12 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use watch::{
-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
-    title_memory_remapping,
-    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+    KernelWrite, ViewShort, kernel_will_write, kernel_write_begins, kernel_writing, kernel_wrote,
+    title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    title_memory_remapping, title_memory_unmapping, title_memory_view_again,
+    title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
 fn enabled_by_default(name: &str) -> bool {

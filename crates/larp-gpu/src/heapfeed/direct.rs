@@ -60,14 +60,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT` (auto-on by default when the host supports
-/// `D3D12_HEAP_TYPE_GPU_UPLOAD`, `LARP_HEAP_DIRECT=0` disables): whether the
-/// fed heap is requested in CPU-mapped card memory. Hosts without GPU upload
-/// heaps fall back to the copy queue regardless. Read once.
+/// `LARP_HEAP_DIRECT` (opt-in on Strix Halo; `LARP_HEAP_DIRECT=1` enables):
+/// whether the fed heap is requested in CPU-mapped card memory. This was
+/// auto-on for Windows dGPUs with large BAR; on unified memory with a
+/// patched RADV it needs an explicit A/B before becoming default. Hosts
+/// without GPU upload heaps fall back to the copy queue regardless.
 fn parse_wanted(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 

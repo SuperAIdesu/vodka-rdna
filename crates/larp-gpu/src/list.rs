@@ -11,6 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
+use std::sync::atomic::Ordering;
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -93,6 +94,39 @@ struct Allocator {
     kind: u32,
 }
 
+/// [`barrier`]'s account of a list's global UAV barriers: whether one is
+/// still the last thing recorded that matters. A global UAV barrier waits
+/// for every shader write before it, and through vkd3d becomes a
+/// full-pipeline drain; a second one with no work between is pure cost.
+/// Any draw, dispatch or state call clears it (through [`with_state`]), and
+/// a barrier that records a global UAV barrier sets it again.
+#[derive(Default)]
+struct UavDedup {
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl UavDedup {
+    fn recorded_work(&self) {
+        self.pending.store(false, Ordering::Relaxed);
+    }
+
+    fn covered(&self) -> bool {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    fn recorded(&self) {
+        self.pending.store(true, Ordering::Relaxed);
+    }
+
+    fn kept(&self, covered: bool) {
+        self.pending.store(covered, Ordering::Relaxed);
+    }
+
+    fn reset(&self) {
+        self.pending.store(false, Ordering::Relaxed);
+    }
+}
+
 /// The layout the title's inlined code reads.
 #[repr(C)]
 struct List {
@@ -131,6 +165,9 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// For [`barrier`]: whether a global UAV barrier it recorded is still
+    /// the last thing recorded (`LARP_BARRIER_DEDUP`).
+    uav_pending: UavDedup,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
@@ -141,6 +178,9 @@ struct List {
 struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
+    /// Copies and resolves this part recorded into host copies, for their
+    /// submission ([`crate::texture::submit_gpu_written`]).
+    gpu_written: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -160,7 +200,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
+    let list_object = unsafe { &*this.cast::<List>() };
+    // A draw, dispatch or state call: what comes next may write unordered
+    // access memory, so a global UAV barrier recorded before does not cover
+    // it.
+    list_object.uav_pending.recorded_work();
+    // SAFETY: as above: the list's draw state.
+    let state = &list_object.state;
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -275,6 +321,9 @@ pub(crate) struct Detached {
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<crate::draw::State>,
+    /// Copies and resolves this recording wrote into host copies
+    /// ([`crate::texture::submit_gpu_written`]).
+    gpu_written: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
 }
 
 impl Detached {
@@ -388,7 +437,7 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, gpu_written }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
@@ -404,6 +453,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
+        crate::texture::submit_gpu_written(&gpu_written);
         if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -487,7 +537,8 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        let gpu_written = crate::texture::take_list_gpu_written(&done);
+        list.earlier.push(Part { waits, host: done, gpu_written });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -597,7 +648,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::take(&mut list.gate);
-        list.earlier.push(Part { waits, host: done });
+        let gpu_written = crate::texture::take_list_gpu_written(&done);
+        list.earlier.push(Part { waits, host: done, gpu_written });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -689,6 +741,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
+        let gpu_written = crate::texture::take_list_gpu_written(&host);
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -698,6 +751,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: None,
+                        gpu_written: part.gpu_written,
                     },
                 )
             })
@@ -708,6 +762,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: Some(state),
+                gpu_written,
             },
         ));
         let mut places = Vec::new();
@@ -787,17 +842,20 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let start = taken.len();
+        let gpu_written = crate::texture::take_list_gpu_written(&host);
         for part in earlier {
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
+                gpu_written: part.gpu_written,
             });
         }
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
+            gpu_written,
         });
         let places = start..taken.len();
         order.extend(places.clone());
@@ -931,6 +989,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         },
         earlier: Vec::new(),
         gate: Vec::new(),
+        uav_pending: UavDedup::default(),
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
@@ -986,8 +1045,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            let _ = crate::texture::take_list_gpu_written(host);
+        }
+        for part in &list.earlier {
+            let _ = crate::texture::take_list_gpu_written(&part.host);
+        }
         list.earlier.clear();
         list.gate.clear();
+        // A new recording starts with no global UAV barrier standing.
+        list.uav_pending.reset();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1081,6 +1148,18 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Global UAV barriers [`barrier`] left out because one already stood since
+/// the last work that could write unordered access memory.
+static UAV_BARRIERS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// About duplicate global UAV barriers: on unless `LARP_BARRIER_DEDUP=0`.
+/// Through vkd3d every global UAV barrier becomes a full-pipeline drain, so
+/// a duplicate with no work between is pure cost.
+fn barrier_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BARRIER_DEDUP").map_or(true, |value| value != "0"))
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1093,6 +1172,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // SAFETY: the title passes one of our lists.
+        let pending = unsafe { &(*this.cast::<List>()).uav_pending };
+        let covered = barrier_dedup() && pending.covered();
         LEGACY.with_borrow_mut(|host| {
             host.clear();
             host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
@@ -1101,9 +1183,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             if barriers.iter().any(|b| {
                 b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
             }) {
-                host.push(UAV_BARRIER);
+                if covered {
+                    UAV_BARRIERS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    host.push(UAV_BARRIER);
+                }
+                pending.recorded();
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            } else {
+                // Transitions only: an earlier global UAV barrier still stands.
+                pending.kept(covered);
             }
             if !host.is_empty() {
                 list.note_gpu_work();
@@ -1304,13 +1394,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         }
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
-        crate::texture::host_written(dst);
+        crate::texture::host_written_list(list, dst, None);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         list.note_gpu_work();
         list.bump_indirect_epoch();
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        // As for a region copy: every level.
+        twin_copies(list, dst, None);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1438,7 +1530,7 @@ extern "system" fn copy_texture_region(
         from.resource = texture.as_raw().cast_const().cast();
     }
     uses(list, dst.resource, COPY_DEST);
-    crate::texture::host_written(dst.resource);
+    crate::texture::host_written_list(list, dst.resource, Some(dst.footprint.offset as u32));
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -1479,6 +1571,38 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    // The views placed over the destination have textures of their own:
+    // they take the level too (`LARP_PLACED_COPIED`).
+    twin_copies(list, dst.resource, Some(dst.footprint.offset as u32));
+}
+
+/// After `list` copied into title texture `dst` (subresource `sub` of its
+/// host copy, or every one): the same goes into the textures of the views
+/// placed over it ([`crate::resource::placed_twins`],
+/// `LARP_PLACED_COPIED`; nothing without the switch).
+fn twin_copies(list: &crate::host::HostList, dst: This, sub: Option<u32>) {
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    for (twin, levels) in crate::resource::placed_twins(dst) {
+        let copied = crate::texture::twin_copy(list, twin, levels, dst, sub);
+        if copied {
+            uses(list, twin, SHADER_RESOURCE);
+        }
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            let shape = (!dst.is_null()).then(|| crate::resource::shape(dst));
+            tracing::info!(
+                texture = ?dst,
+                view = ?twin,
+                subresource = ?sub,
+                shape = ?shape,
+                view_levels = levels,
+                copied,
+                copies = n,
+                "a copy into a title texture goes into the view placed over it too (LARP_PLACED_COPIED)"
+            );
+        }
+    }
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -1747,7 +1871,7 @@ extern "system" fn resolve(
         }
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
-        crate::texture::host_written(dst);
+        crate::texture::host_written_list(list, dst, Some(dst_sub));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         list.note_gpu_work();

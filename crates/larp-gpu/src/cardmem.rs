@@ -175,7 +175,7 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = crate::host::host().and_then(|h| h.card_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -587,7 +587,10 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        // Keyed on unified host memory, not the moving local DXGI budget:
+        // a Strix Halo local group that starts small must not lock the run
+        // into the small-card sharing path.
+        None => *BY_BUDGET.get_or_init(|| crate::host::unified_budget() < SHARE_UNDER),
     })
 }
 
@@ -598,7 +601,10 @@ pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => {
+            let tight = crate::host::unified_budget() < SHARE_UNDER;
+            *TIGHT.get_or_init(|| tight)
+        }
     }
 }
 

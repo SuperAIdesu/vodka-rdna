@@ -3696,6 +3696,16 @@ impl State {
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
+                if !crate::um::cpu_ask(v.address, u64::from(v.size), "vertex buffer")
+                    && let Some(gpu) = crate::um::gpu_at(v.address, u64::from(v.size))
+                {
+                    *view = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: gpu,
+                        SizeInBytes: v.size,
+                        StrideInBytes: v.stride,
+                    };
+                    continue;
+                }
                 let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
                     whole = false;
                     continue;
@@ -3722,18 +3732,33 @@ impl State {
             self.input_index = None;
             self.input_copies.retain(|c| !c.0);
             let v = self.index;
-            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
-                return false;
+            let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
+                crate::um::gpu_at(v.address, u64::from(v.size))
+            } else {
+                None
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
-                Format: DXGI_FORMAT(v.format as i32),
+            let view = match direct {
+                Some(gpu) => D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: gpu,
+                    SizeInBytes: v.size,
+                    Format: DXGI_FORMAT(v.format as i32),
+                },
+                None => {
+                    let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
+                        return false;
+                    };
+                    shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+                    let view = D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v.size,
+                        Format: DXGI_FORMAT(v.format as i32),
+                    };
+                    self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+                    view
+                }
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
         true

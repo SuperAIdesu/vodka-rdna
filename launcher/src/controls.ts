@@ -34,7 +34,7 @@ export const pathFields: PathFieldMeta[] = [
     key: 'cacheDir',
     label: 'Shader Cache Directory',
     shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache (NVMe SSD recommended; exclude in Windows Defender via PC Setup)',
+    help: 'Compiled shaders and pipeline cache (NVMe SSD recommended)',
   },
   {
     key: 'bindings',
@@ -74,7 +74,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
     label: 'Console Profile',
-    description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.',
+    description: 'Series S uses lighter settings and hits 60 FPS more easily; Series X uses higher console presets.',
     control: 'segmented',
     choices: [
       ['series-s', 'Series S'],
@@ -82,15 +82,9 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'useMfgUnlocker',
-    label: 'Built-in MFG-Unlocker',
-    description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
-    control: 'toggle',
-  },
-  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
-    description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
+    description: 'Shows frame time, FPS, and memory usage on screen (toggle anytime with F9).',
     control: 'toggle',
   },
   {
@@ -147,13 +141,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'allowTearing',
     label: 'Allow Tearing (VRR / Low Latency)',
-    description: 'Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.',
+    description: 'Uses tearing presents for lowest latency and VRR/FreeSync. Turn Off if you see a horizontal tear line on non-VRR displays.',
     control: 'toggle',
   },
   {
     key: 'vsync',
     label: 'VSync',
-    description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing, including with DLSS Frame Generation when supported by your driver.',
+    description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing.',
     control: 'toggle',
   },
   {
@@ -192,7 +186,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'autoMinimize',
     label: 'Minimize Launcher While Playing',
-    description: 'Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.',
+    description: 'Minimizes the launcher window when the game starts and restores it on exit.',
     control: 'toggle',
   },
   {
@@ -210,7 +204,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Runs compute workloads on a dedicated D3D12 compute queue for higher 1% lows. Turn Off if you experience GPU device-removed crashes on older drivers.',
+    description: 'Runs compute workloads on a dedicated D3D12 compute queue for higher 1% lows. Turn Off if you experience GPU device-removed crashes.',
     control: 'toggle',
   },
   {
@@ -242,28 +236,6 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: pairChoices('5', '6', '7', '8'),
   },
   {
-    key: 'dlssPreset',
-    label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
-    control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
-  },
-  {
-    key: 'dlssInt8',
-    label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Hardware INT8 Tensor Core kernels for DLSS SR & Ray Reconstruction on RTX 20/30 GPUs (dlssg_sm86). Auto accelerates RR (all modes) & SR Performance/Ultra Perf; Preset M/L forces INT8 on all quality modes including Quality. With the MFG Unlocker on, the INT8 package does DLSS frame generation itself and the Unlocker is not loaded (the two crash together).',
-    control: 'select',
-    choices: [
-      ['off', 'Off (Stock FP16)'],
-      ['auto-precision', 'Auto · Precision (INT8)'],
-      ['auto-performance', 'Auto · Performance (INT8 2:4)'],
-      ['m-int8', 'Preset M · Precision (INT8)'],
-      ['m-perf', 'Preset M · Performance (INT8 2:4)'],
-      ['l-int8', 'Preset L · Precision (INT8)'],
-      ['l-perf', 'Preset L · Performance (INT8 2:4)'],
-    ],
-  },
-  {
     key: 'mipBias',
     label: 'Texture Mip Bias',
     description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
@@ -281,8 +253,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'cardBudget',
-    label: 'Card VRAM Budget',
-    description: 'Caps the VRAM allocation budget used by the compatibility layer.',
+    label: 'GPU Memory Budget',
+    description: 'Caps the GPU memory allocation budget used by the compatibility layer.',
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -291,7 +263,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'keptMipsMb',
     label: 'Texture Retention Cache Budget',
-    description: 'Optional MiB cap (LARP_KEPT_MIPS_MB) for keeping streamed texture mips resident in VRAM. Leave blank for Auto (128–512 MiB); 16–32 GB GPUs can raise this (e.g. 1024–2048) to reduce re-uploads.',
+    description: 'Optional MiB cap (LARP_KEPT_MIPS_MB) for keeping streamed texture mips resident in GPU memory. Leave blank for Auto.',
     control: 'integer',
     min: 1,
     placeholder: 'Auto',
@@ -305,12 +277,6 @@ export const launchFields: LaunchFieldMeta[] = [
     min: 0,
     placeholder: '256',
     unit: 'GB',
-  },
-  {
-    key: 'mfgUnlocker',
-    label: 'Custom MFG-Unlocker DLL',
-    description: 'Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.',
-    control: 'dll',
   },
   {
     key: 'ultimateEdition',
@@ -473,15 +439,8 @@ export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_de
 export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
-  'dlssPreset',
-  'ray_reconstruction',
-  'dlssInt8',
   'upscaler_sharpening',
-  'upscaler_sharpener',
   'frame_generation',
-  'frame_generator',
-  'useMfgUnlocker',
-  'reflex',
   'anti_lag',
 ]
 
@@ -508,7 +467,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['diagnosticMode', 'mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['diagnosticMode', 'ultimateEdition', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
@@ -516,16 +475,12 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
   resolution: 'Output display resolution. 16:10 and ultrawide sizes (2560×1600, 3440×1440, 5120×1440, ...) turn on the bundled any-resolution patches (VI-Ultrawide) automatically; uw-options.ini is not used with them.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
-  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
-  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
-  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
-  reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
-  anti_lag: 'AMD Anti-Lag 2: reduces input latency on Radeon cards (Adrenalin 24.x or newer). On by default.',
-  texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with FSR (FFX).',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native renders at full resolution for the best image (Series X only).',
+  upscaler_sharpening: 'Post-upscale sharpening strength (built-in RCAS for FSR).',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion. FSR/FFX frame generation is 2×.',
+  anti_lag: 'AMD Anti-Lag 2: reduces input latency on supported Radeon drivers. On by default.',
+  texture_detail: 'Lowering texture detail saves GPU memory on unified-memory systems.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
   vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
@@ -565,35 +520,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   upscaler: [
     { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
-    { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
-    { value: 'xess', label: 'XeSS' },
-  ],
-  ray_reconstruction: [
-    { value: 'off', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
-  ],
-  upscaler_sharpener: [
-    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
-    { value: 'cas', label: 'CAS' },
   ],
   frame_generation: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: '2x', label: '2×' },
-    { value: '3x', label: '3×' },
-    { value: '4x', label: '4×' },
-  ],
-  frame_generator: [
-    { value: 'default', label: 'Auto' },
-    { value: 'dlss', label: 'DLSS' },
-    { value: 'fsr', label: 'FSR' },
-    { value: 'xess', label: 'XeSS' },
-  ],
-  reflex: [
-    { value: 'default', label: 'Auto' },
-    { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
-    { value: 'boost', label: 'Boost' },
   ],
   anti_lag: [
     { value: 'default', label: 'Auto' },
@@ -647,13 +578,7 @@ export const advancedGroups = [
 export const runtimeHighlights: Record<string, string> = {
   agility: 'Core D3D12',
   sdl: 'Window & Input',
-  dlss: 'RTX Upscaling',
-  'dlss-rr': 'RTX Ray Reconstruction',
-  'dlss-int8': 'RTX 20/30 INT8 Acceleration',
-  fsr: 'Universal FSR',
-  xess: 'Intel XeSS SR + FG',
-  streamline: 'DLSS Frame Gen + Reflex',
-  mfg: 'RTX 20/30/40 DLSS FG Unlocker',
+  fsr: 'Universal FSR / FFX',
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */

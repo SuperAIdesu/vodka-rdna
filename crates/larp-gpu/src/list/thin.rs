@@ -2144,6 +2144,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            uav_pending: Default::default(),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;

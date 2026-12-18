@@ -48,9 +48,9 @@ use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
-/// Copies that can be numbered (the run of heap slots is one longer). A
-/// listed frame of the opening cutscene names about 50 windows.
-const COPIES: u32 = 1023;
+/// Copies that can be numbered (the run of heap slots is one longer).
+/// The top numbers are reserved for in-place stretches of title memory.
+const COPIES: u32 = (1 << 12) - 1;
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -59,6 +59,191 @@ const PAGE: u64 = 1 << 16;
 /// size (a large one is one section): a raw view reaches 2^27 dwords at
 /// most, and a directory offset is 32 bits.
 const SECTION: u64 = crate::pieces::LARGE;
+/// A stretch of title memory reached in place, and how many there may be.
+/// The first stretch starts at the lowest address unified memory shows
+/// ([`crate::um::CELL`]); later ones align to [`STRETCH`].
+const STRETCH: u64 = 128 << 20;
+const STRETCHES: usize = 1 << 10;
+const STRETCH_TOP: usize = COPIES as usize - 1 - card::LIMIT;
+/// Pages of a 4 MiB cell (the unit unified memory shows in place).
+const CELL_PAGES: u64 = crate::um::CELL as u64 / PAGE;
+/// One arena's page, as a directory offset (kept for the packed walker).
+const PACKED_LIMIT: u64 = 64 << 20;
+/// Frames over which every packed structure is looked at again.
+const SWEEP: usize = 128;
+/// A packed structure not named for so many frames is looked at anyway.
+const AGAIN: u64 = 8;
+
+/// Local minimal card-page limiter: the target crate has no card-merge
+/// shader/submission hook yet, so no card pages are reserved. Keeping the
+/// limit named makes the number layout match xmem's in-place stretches.
+mod card {
+    pub(super) const LIMIT: usize = 0;
+}
+
+/// A page moved in place, for the directory.
+fn within(page: u64) -> u64 {
+    let at = page * PAGE;
+    if at < STRETCH {
+        at - crate::um::CELL as u64
+    } else {
+        at % STRETCH
+    }
+}
+
+fn stretched(n: usize) -> bool {
+    n <= STRETCH_TOP && n + STRETCHES > STRETCH_TOP
+}
+
+/// Whether title memory is reached in place (default on; `LARP_BVH_IN_PLACE`
+/// or `VICTORY_BVH_IN_PLACE` set to `0`/`off`/`false`/`no` disables).
+pub(crate) fn in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mut set = false;
+        for key in ["VICTORY_BVH_IN_PLACE", "LARP_BVH_IN_PLACE"] {
+            if let Ok(value) = std::env::var(key) {
+                set = true;
+                let v = value.trim().to_ascii_lowercase();
+                if !matches!(v.as_str(), "0" | "off" | "false" | "no") {
+                    return true;
+                }
+            }
+        }
+        !set
+    })
+}
+
+/// Bookkeeping for `whole` / `let_go`: title memory the title committed
+/// whole (shown in place from the start), and ranges it let go. Kept in a
+/// small pure state so the transitions can be tested without a GPU.
+struct InPlaceBook {
+    whole: Vec<(u64, u64)>,
+    let_go: Vec<(u64, u64)>,
+    whole_pending: bool,
+    let_go_pending: bool,
+    /// Whether any page was put in place (a `let_go` matters only then).
+    placed: bool,
+}
+
+impl InPlaceBook {
+    const fn new() -> Self {
+        Self {
+            whole: Vec::new(),
+            let_go: Vec::new(),
+            whole_pending: false,
+            let_go_pending: false,
+            placed: false,
+        }
+    }
+
+    fn whole(&mut self, at: u64, len: u64, enabled: bool) {
+        if len == 0 || !enabled {
+            return;
+        }
+        self.whole.push((at, len));
+        self.whole_pending = true;
+    }
+
+    fn let_go(&mut self, at: u64, len: u64) {
+        if len == 0 || !self.placed {
+            return;
+        }
+        self.whole.retain(|&(start, _)| start != at);
+        self.let_go.push((at, len));
+        self.let_go_pending = true;
+    }
+
+    fn mark_placed(&mut self) {
+        self.placed = true;
+    }
+
+    fn take_whole(&mut self) -> Option<Vec<(u64, u64)>> {
+        if !self.whole_pending {
+            return None;
+        }
+        self.whole_pending = false;
+        Some(std::mem::take(&mut self.whole))
+    }
+
+    fn take_let_go(&mut self) -> Option<Vec<(u64, u64)>> {
+        if !self.let_go_pending {
+            return None;
+        }
+        self.let_go_pending = false;
+        Some(std::mem::take(&mut self.let_go))
+    }
+
+    fn requeue_whole(&mut self, later: Vec<(u64, u64)>) {
+        if later.is_empty() {
+            return;
+        }
+        self.whole.extend(later);
+        self.whole_pending = true;
+    }
+}
+
+static IN_PLACE_BOOK: Mutex<InPlaceBook> = Mutex::new(InPlaceBook::new());
+
+fn in_place_book() -> std::sync::MutexGuard<'static, InPlaceBook> {
+    IN_PLACE_BOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mark_placed() {
+    in_place_book().mark_placed();
+}
+
+/// Title memory the title committed whole and the driver shows at once
+/// (`um::alias`): in place it is reached by address from the first shader
+/// on. A page first reached through its fault is a lost access, and what
+/// the structure builder stores in one stays lost.
+pub(crate) fn whole(at: usize, len: usize) {
+    in_place_book().whole(at as u64, len as u64, in_place());
+}
+
+/// Title memory `[at, at + len)` is about to show something else or be
+/// freed (`um::span_gone`): any in-place entries showing it are dropped.
+pub(crate) fn let_go(at: usize, len: usize) {
+    in_place_book().let_go(at as u64, len as u64);
+}
+
+/// A packed ("dehydrated") structure the builder came to.
+struct Packed {
+    frame: u64,
+    len: u64,
+    header: u64,
+}
+
+/// The bytes of a packed structure whose first two dwords these are: the
+/// version (6) with the marks of a bottom level and of one that is packed,
+/// and its size unpacked in 64-byte nodes.
+fn packed_len(header: u64) -> Option<u64> {
+    let (version, nodes) = (header as u32, header >> 32);
+    let marks = version >> 16;
+    let len = (nodes + 1) * 64;
+    (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED_LIMIT).then_some(len)
+}
+
+/// Puts what `title` holds into `ours` (what was last taken): the dwords
+/// that differ. How many.
+#[cfg_attr(not(test), allow(dead_code))]
+fn merge(title: &[u8; 4096], ours: &mut [u8], never: bool) -> usize {
+    if never {
+        ours.copy_from_slice(title);
+        return title.len() / 4;
+    }
+    if ours == title {
+        return 0;
+    }
+    let mut changed = 0;
+    for (t, o) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)) {
+        if t != o {
+            o.copy_from_slice(t);
+            changed += 1;
+        }
+    }
+    changed
+}
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
@@ -88,6 +273,16 @@ struct Memory {
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// In-place stretches: number (near [`STRETCH_TOP`]), mirror buffer,
+    /// offset in that buffer.
+    stretches: Vec<(usize, ID3D12Resource, u64)>,
+    stretch_made: Vec<bool>,
+    /// Pages currently shown in place.
+    placed: u64,
+    /// Packed structures the builder came to.
+    packed: HashMap<u64, Packed>,
+    packed_order: Vec<u64>,
+    packed_sweep: usize,
 }
 
 /// A numbered copy.
@@ -122,6 +317,7 @@ struct HeapRun {
     base: u32,
     shown: Vec<u64>,
     handed: u64,
+    stretches_shown: usize,
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -215,7 +411,228 @@ impl Memory {
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
+            stretches: Vec::new(),
+            stretch_made: vec![false; STRETCHES],
+            placed: 0,
+            packed: HashMap::new(),
+            packed_order: Vec::new(),
+            packed_sweep: 0,
         })
+    }
+
+    /// The directory's entry of `page` as the low number (0: none), without
+    /// masking: a stretch's number is near [`STRETCH_TOP`].
+    fn copy_of(&self, page: u64) -> Option<u32> {
+        if page >= u64::from(MEMORY_PAGES) {
+            return None;
+        }
+        self.entry(page).0.checked_sub(1)
+    }
+
+    /// Gets or makes the mirror stretch `k` of title memory reached in
+    /// place, and its number in the directory/view run.
+    fn stretch(&mut self, k: usize) -> Option<usize> {
+        if k >= STRETCHES {
+            return None;
+        }
+        let n = STRETCH_TOP - k;
+        if self.stretch_made[k] {
+            return Some(n);
+        }
+        let start = (k as u64 * STRETCH).max(crate::um::CELL as u64);
+        let (buffer, offset) = crate::um::mirror_over(start, STRETCH)?;
+        crate::host::name(&buffer, || format!("title memory by address: stretch {k}"));
+        self.stretches.push((n, buffer, offset));
+        self.stretch_made[k] = true;
+        Some(n)
+    }
+
+    /// Whether `page` can be reached directly in place: unified memory
+    /// covers it, a mirror can be placed there, and it is not a piece of
+    /// title buffer the copies already own.
+    fn direct(&self, page: u64) -> bool {
+        let at = page * PAGE;
+        static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let low = *LOW.get_or_init(|| {
+            std::env::var_os("VICTORY_LOW_MEMORY").is_none_or(|v| v != "0")
+        });
+        (page >= 0x1_0000 || low)
+            && page < u64::from(MEMORY_PAGES) - 1
+            && crate::um::covers(at, PAGE)
+            && crate::um::placeable(at, PAGE)
+            && crate::texture::committed(at as *const u8, PAGE as usize)
+            && !crate::pieces::holds(at, PAGE)
+    }
+
+    /// Puts `page` in place in a stretch of title memory itself, filling
+    /// the rest of its 4 MiB cell too when it is direct. Whether it is in
+    /// place after.
+    fn put_in_place(&mut self, page: u64) -> bool {
+        if let Some(n) = self.copy_of(page) {
+            return stretched(n as usize);
+        }
+        if !self.direct(page) {
+            return false;
+        }
+        let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+            return false;
+        };
+        let first = page / CELL_PAGES * CELL_PAGES;
+        let mut placed = 0u64;
+        for other in first..first + CELL_PAGES {
+            if self.entry(other).0 == 0 && (other == page || self.direct(other)) {
+                self.fill(other, n as u32 + 1, within(other) as u32);
+                crate::um::lazy::want((other * PAGE) as usize, PAGE as usize);
+                placed += 1;
+            }
+        }
+        if placed != 0 {
+            self.placed += placed;
+            mark_placed();
+        }
+        true
+    }
+
+    /// [`Memory::put_in_place`] of every page of `[at, at + len)`; false if
+    /// a stretch of it has no mirror yet.
+    fn put_whole(&mut self, at: u64, len: u64) -> bool {
+        let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+        let mut placed = 0u64;
+        for page in at / PAGE..end {
+            if self.entry(page).0 != 0 || !self.direct(page) {
+                continue;
+            }
+            let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+                return false;
+            };
+            self.fill(page, n as u32 + 1, within(page) as u32);
+            placed += 1;
+        }
+        if placed != 0 {
+            crate::um::lazy::want(at as usize, len as usize);
+            self.placed += placed;
+            mark_placed();
+            tracing::info!(
+                start = format_args!("{at:#x}"),
+                mb = len >> 20,
+                pages = placed,
+                "title memory by address: memory the title committed whole is in place from the start"
+            );
+        }
+        true
+    }
+
+    /// Drops in-place entries whose pages show title memory let go.
+    fn let_go(&mut self, ranges: Vec<(u64, u64)>) {
+        for (at, len) in ranges {
+            let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+            for page in at / PAGE..end {
+                if self.copy_of(page).is_some_and(|n| stretched(n as usize)) {
+                    self.empty(page);
+                    self.placed = self.placed.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// The bytes of a packed ("dehydrated") structure title memory has at
+    /// `address` by now, and its first two dwords.
+    fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
+        if address & 0xFF != 0 || !crate::texture::committed(address as *const u8, 8) {
+            return None;
+        }
+        let mut header = [0u8; 8];
+        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+        let header = u64::from_le_bytes(header);
+        Some((packed_len(header)?, header))
+    }
+
+    /// Whether the packed structure at `address` is still in title memory.
+    fn there(&self, address: u64) -> bool {
+        if !crate::texture::committed(address as *const u8, 8) {
+            return false;
+        }
+        let mut header = [0u8; 8];
+        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+        self.packed.get(&address).is_some_and(|p| p.header == u64::from_le_bytes(header))
+    }
+
+    /// The packed structure at `address` is gone: forget it.
+    fn gone(&mut self, address: u64) {
+        if let Some(packed) = self.packed.remove(&address) {
+            tracing::debug!(
+                address = format_args!("{address:#x}"),
+                len = packed.len,
+                "title memory by address: a packed structure is gone"
+            );
+        }
+    }
+
+    /// Looks at some of the packed structures again.
+    fn look_again(&mut self) {
+        if self.packed_order.is_empty() {
+            return;
+        }
+        for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
+            self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
+            let address = self.packed_order[self.packed_sweep];
+            if !self.packed.contains_key(&address) {
+                self.packed_order.swap_remove(self.packed_sweep);
+                if self.packed_order.is_empty() {
+                    break;
+                }
+            } else if !self.there(address) {
+                self.gone(address);
+            }
+        }
+    }
+
+    /// Maps every page of the packed structure at `address`.
+    fn hold_packed(&mut self, address: u64, len: u64) {
+        let last = (address + len - 1) / PAGE;
+        for page in address / PAGE..=last {
+            let _ = self.map(page * PAGE);
+        }
+    }
+
+    /// At the submission of a list whose builder dispatch was given
+    /// `address` outside buffers: title memory may have streamed the packed
+    /// structure in after the list was recorded, so look again and map its
+    /// pages. (Target lacks `Shadow::resend`, so the copy is refreshed by
+    /// the next list; this keeps the structure/pages known meanwhile.)
+    fn land(&mut self, address: u64) {
+        let page = address / PAGE;
+        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+            return;
+        }
+        let Some((len, header)) = self.packed_at(address) else {
+            return;
+        };
+        let frame = crate::frame::current();
+        self.now = self.now.max(frame);
+        if let Some(known) = self.packed.get_mut(&address) {
+            let soon = known.frame + AGAIN >= frame;
+            known.frame = frame;
+            if known.header == header && soon {
+                return;
+            }
+            if known.header != header {
+                self.gone(address);
+            }
+        }
+        let last = (address + len - 1) / PAGE;
+        if !self.packed.contains_key(&address) {
+            self.packed.insert(address, Packed { frame, len, header });
+            self.packed_order.push(address);
+            tracing::debug!(
+                address = format_args!("{address:#x}"),
+                len,
+                "title memory by address: a packed structure came"
+            );
+        }
+        for page in page..=last {
+            let _ = self.map(page * PAGE);
+        }
     }
 
     /// Gives the page of `address` its copy, if it has none and the memory
@@ -232,6 +649,9 @@ impl Memory {
             if let Some(Some(c)) = self.copies.get(n as usize - 1) {
                 c_used(c, self.now);
             }
+            return Ok(());
+        }
+        if in_place() && self.put_in_place(page) {
             return Ok(());
         }
         let start = page * PAGE;
@@ -369,7 +789,12 @@ impl Memory {
         if let Some(n) = self.free.pop() {
             return Some(n as usize);
         }
-        if self.copies.len() < COPIES as usize {
+        let most = if in_place() {
+            STRETCH_TOP + 1 - STRETCHES
+        } else {
+            COPIES as usize
+        };
+        if self.copies.len() < most {
             self.copies.push(None);
             return Some(self.copies.len() - 1);
         }
@@ -431,8 +856,17 @@ impl Memory {
                 );
             }
         }
+        pages.sort_unstable();
+        pages.dedup();
         for page in pages {
-            let _ = self.map(u64::from(page) * PAGE);
+            let page = u64::from(page);
+            if self.copy_of(page).is_some() {
+                continue;
+            }
+            if in_place() && self.put_in_place(page) {
+                continue;
+            }
+            let _ = self.map(page * PAGE);
         }
     }
 
@@ -577,15 +1011,52 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    let (let_go, whole) = {
+        let mut book = in_place_book();
+        (book.take_let_go(), book.take_whole())
+    };
+    if let Some(ranges) = let_go {
+        m.let_go(ranges);
+    }
+    if let Some(ranges) = whole {
+        let later: Vec<(u64, u64)> = ranges
+            .into_iter()
+            .filter(|&(at, len)| !m.put_whole(at, len))
+            .collect();
+        in_place_book().requeue_whole(later);
+    }
     let frame = crate::frame::current();
     m.now = frame;
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        m.look_again();
     }
     for &address in addresses {
-        m.name(address);
+        // A packed ("dehydrated") structure a build dispatch names: title
+        // memory ships them packed and the builder unpacks them in place.
+        // Map its pages now if its header is already there, and look again
+        // at submission in case it streams in before the list runs.
+        if writes && address >= 1 << 32 && list.first_use(usize::MAX - (7 << 33) - ((address >> 8) as usize & 0x3FFF_FFFF)) {
+            if let Some((len, _)) = m.packed_at(address) {
+                m.hold_packed(address, len);
+            }
+            list.defer_host(move || {
+                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    m.land(address);
+                }
+            });
+        }
+        if writes && address >= 1 << 32 {
+            let mut at = address;
+            while at < address + (4 << 20) {
+                let _ = m.map(at);
+                at += PAGE;
+            }
+        } else {
+            m.name(address);
+        }
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
@@ -605,10 +1076,17 @@ pub(crate) fn ready(
     if !m.heaps.contains_key(&key) {
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        // Every slot of the run starts null: a number must never show a view
+        // of another kind (copies, in-place stretches, unused).
+        for n in 0..=COPIES {
+            heap.null_raw_uav_at(base + n);
+        }
+        m.heaps.insert(
+            key,
+            HeapRun { base, shown: Vec::new(), handed: 0, stretches_shown: 0 },
+        );
     }
-    let (handed, copies) = (m.handed, &m.copies);
+    let (handed, copies, stretches) = (m.handed, &m.copies, &m.stretches);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
         // Slots of numbers handed out (or given back) since: the copy that
@@ -631,6 +1109,10 @@ pub(crate) fn ready(
         }
         run.handed = handed;
     }
+    for (n, buffer, offset) in stretches.iter().skip(run.stretches_shown) {
+        heap.raw_uav_at(run.base + 1 + *n as u32, buffer, *offset, STRETCH);
+    }
+    run.stretches_shown = stretches.len();
     let base = run.base;
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
@@ -698,4 +1180,92 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_piece_takes_what_changed() {
+        let mut title = [7u8; 4096];
+        let mut ours = vec![0u8; 4096];
+        assert_eq!(merge(&title, &mut ours, true), 1024);
+        assert_eq!(ours, title);
+        assert_eq!(merge(&title, &mut ours, false), 0);
+        title[41] = 8;
+        assert_eq!(merge(&title, &mut ours, false), 1);
+        assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn a_packed_structure_is_known_by_its_header() {
+        let header = |version: u32, nodes: u32| u64::from(version) | u64::from(nodes) << 32;
+        assert_eq!(packed_len(header(0x8102_0006, 0x9a1a)), Some(0x9a1b * 64));
+        assert_eq!(packed_len(header(0x8002_0006, 0x9a1a)), None);
+        assert_eq!(packed_len(header(0x0000_0006, 5)), None);
+        assert_eq!(packed_len(header(0x8102_0007, 5)), None);
+        assert_eq!(packed_len(header(0x8102_0006, 0)), None);
+        assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn in_place_whole_and_let_go_are_bookkept() {
+        let mut book = InPlaceBook::new();
+        assert!(book.take_whole().is_none());
+        assert!(book.take_let_go().is_none());
+
+        // Whole ranges only matter in place and with bytes.
+        book.whole(0x10_0000, PAGE, false);
+        book.whole(0x10_0000, 0, true);
+        assert!(!book.whole_pending);
+        assert!(book.whole.is_empty());
+
+        book.whole(0x10_0000, PAGE, true);
+        book.whole(0x20_0000, PAGE, true);
+        assert!(book.whole_pending);
+        let taken = book.take_whole().unwrap();
+        assert_eq!(taken, vec![(0x10_0000, PAGE), (0x20_0000, PAGE)]);
+        assert!(!book.whole_pending);
+        assert!(book.take_whole().is_none());
+
+        // A failed placement keeps the range queued for the next list.
+        book.requeue_whole(vec![(0x20_0000, PAGE)]);
+        assert!(book.whole_pending);
+        assert_eq!(book.take_whole().unwrap(), vec![(0x20_0000, PAGE)]);
+
+        // Let-go ranges do nothing until something was placed in place.
+        book.let_go(0x10_0000, PAGE);
+        assert!(!book.let_go_pending);
+        assert!(book.let_go.is_empty());
+
+        book.mark_placed();
+        book.whole(0x10_0000, PAGE, true);
+        book.whole(0x30_0000, PAGE, true);
+        let _ = book.take_whole();
+        book.let_go(0x10_0000, PAGE);
+        assert!(!book.whole.iter().any(|&(at, _)| at == 0x10_0000));
+        assert!(book.whole.iter().any(|&(at, _)| at == 0x30_0000));
+        assert!(book.let_go_pending);
+        assert_eq!(book.take_let_go().unwrap(), vec![(0x10_0000, PAGE)]);
+        assert!(!book.let_go_pending);
+        assert!(book.take_let_go().is_none());
+    }
+
+    #[test]
+    fn in_place_stretch_numbers_sit_below_copies() {
+        // The top stretches are traced downward from STRETCH_TOP.
+        assert!(stretched(STRETCH_TOP));
+        assert!(stretched(STRETCH_TOP + 1 - STRETCHES));
+        assert!(!stretched(STRETCH_TOP + 1));
+        assert!(!stretched(STRETCH_TOP - STRETCHES));
+        // Copies only grow into numbers below the stretches when in place.
+        assert_eq!(STRETCH_TOP + 1 - STRETCHES, COPIES as usize - STRETCHES);
+        // within() is relative to the mirror's start for both stretches.
+        let first = crate::um::CELL as u64;
+        assert_eq!(within(first / PAGE), 0);
+        let later = (STRETCH / PAGE) + 3;
+        assert_eq!(within(later), 3 * PAGE);
+    }
 }

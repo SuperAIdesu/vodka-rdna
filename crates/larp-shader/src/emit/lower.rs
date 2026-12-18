@@ -2859,19 +2859,30 @@ pub fn host_is_wine() -> bool {
 
 /// A switch that is on for AMD hosts and off for others unless `name` says `0` or `1`.
 fn amd_switch(name: &str) -> bool {
-    match std::env::var(name).ok().as_deref().map(str::trim) {
+    amd_switch_value(std::env::var(name).ok().as_deref(), host_is_amd(), host_is_wine(), false)
+}
+
+/// A switch that is on for AMD hosts on Windows and off under Wine (vkd3d-proton on RADV)
+/// unless `name` says `0` or `1`, for Windows `amdxc64` workarounds.
+fn amd_windows_switch(name: &str) -> bool {
+    amd_switch_value(std::env::var(name).ok().as_deref(), host_is_amd(), host_is_wine(), true)
+}
+
+fn amd_switch_value(asked: Option<&str>, is_amd: bool, is_wine: bool, windows_only: bool) -> bool {
+    match asked.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => host_is_amd(),
+        _ => is_amd && !(windows_only && is_wine),
     }
 }
 
 /// `LARP_PLAIN_INTS`: bit fields, 24-bit multiply-adds and high products as shifts, masks and
 /// 64-bit multiplies (as larp writes them), not as `Ubfe`, `Ibfe`, `UMad`, `IMad`, `UMul`
 /// and `IMul`: with those, `amdxc64` crashed compiling the ray tracing resolve programs
-/// (`+0xe8f875`, a write to `0x2000000c`; RX 7900 XTX).
+/// (`+0xe8f875`, a write to `0x2000000c`; RX 7900 XTX). Not auto-enabled under Wine, where
+/// the compiler is RADV's and not `amdxc64`.
 pub fn plain_ints_enabled() -> bool {
-    amd_switch("LARP_PLAIN_INTS")
+    amd_windows_switch("LARP_PLAIN_INTS")
 }
 
 /// `LARP_COHERENT_VIEWS` (larp #1119): the UAVs of a compute program that hands data between
@@ -2890,9 +2901,10 @@ pub fn bvh_fences_enabled() -> bool {
 /// `LARP_HEAP_FIRST_LANE`: a pixel shader's uniform descriptor index that is not a constant is
 /// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4, larp
 /// #151, #636) can otherwise make an address outside the view heap of it and lose the device
-/// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`.
+/// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`. Not auto-enabled under Wine, where
+/// the compiler is RADV's and not `amdxc64`.
 pub fn heap_first_lane_enabled() -> bool {
-    amd_switch("LARP_HEAP_FIRST_LANE")
+    amd_windows_switch("LARP_HEAP_FIRST_LANE")
 }
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
@@ -17264,5 +17276,37 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod amd_switch_tests {
+    use super::amd_switch_value;
+
+    #[test]
+    fn windows_amd_workarounds_are_off_under_wine_unless_overridden() {
+        // Genuine AMD/RADV switches stay on under Wine.
+        assert!(amd_switch_value(None, true, false, false));
+        assert!(amd_switch_value(None, true, true, false));
+        // Windows amdxc64 workarounds: on for AMD on Windows, off under Wine.
+        assert!(amd_switch_value(None, true, false, true));
+        assert!(!amd_switch_value(None, true, true, true));
+        // Non-AMD hosts keep them off by default.
+        assert!(!amd_switch_value(None, false, false, false));
+        assert!(!amd_switch_value(None, false, false, true));
+        // Explicit overrides win on every host and driver.
+        for windows_only in [false, true] {
+            for (is_amd, is_wine) in [(true, false), (true, true), (false, false), (false, true)] {
+                assert!(amd_switch_value(Some("1"), is_amd, is_wine, windows_only));
+                assert!(amd_switch_value(Some(" 1 "), is_amd, is_wine, windows_only));
+                assert!(!amd_switch_value(Some("0"), is_amd, is_wine, windows_only));
+                assert!(!amd_switch_value(Some(" 0 "), is_amd, is_wine, windows_only));
+                // Other values behave as unset.
+                assert_eq!(
+                    amd_switch_value(Some("yes"), is_amd, is_wine, windows_only),
+                    amd_switch_value(None, is_amd, is_wine, windows_only)
+                );
+            }
+        }
     }
 }

@@ -71,7 +71,6 @@ import type {
   PromptStyle,
   RuntimeProgress,
   SaveSource,
-  SetupCheck,
   SettingsTab,
   ShaderStats,
   SprintMode,
@@ -99,9 +98,7 @@ const TITLE_CASE: Values = {
   default: 'Auto',
   borderless: 'Borderless',
   windowed: 'Windowed',
-  dlss: 'DLSS',
   fsr: 'FSR',
-  xess: 'XeSS',
   rcas: 'RCAS',
   cas: 'CAS',
   off: 'Off',
@@ -253,76 +250,21 @@ function formatTimestamp(): string {
 function compactGpuName(gpu: string | null | undefined): string {
   if (!gpu) return hardware ? 'No GPU reported' : 'Detecting…'
   return gpu
-    .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
-    .replace(/\bIntel\(R\)\s+/i, 'Intel ')
     .replace(/\(TM\)|\(R\)/g, '')
     .replace(/\s+/g, ' ')
     .trim()
 }
 
-/** What "Install All Missing" fetches (runtimes.rs install(): keep the two in step). DLSS, Streamline,
- *  MFG-Unlocker and XeSS are optional single installs on vodka-rdna. */
+/** What "Install All Missing" fetches (runtimes.rs install(): keep the two in step). */
 const CORE_RUNTIME_IDS = new Set(['shaders', 'agility', 'sdl', 'fsr'])
 function coreRuntimes(): Package[] {
   return packages.filter(p => CORE_RUNTIME_IDS.has(p.id))
 }
 
-function isNvidiaGpu(): boolean {
-  // vodka-rdna: a card that could not be read counts as AMD's.
-  return Boolean(hardware?.gpu && /nvidia|geforce|rtx|gtx/i.test(hardware.gpu))
-}
-
-function isIntelGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
-}
-
-/** The frame generator a launch uses: Auto is DLSS on NVIDIA, else XeSS (FSR when XeSS's files are missing). */
-function effectiveFrameGenerator(): string {
-  const gen = settingValue('frame_generator')
-  if (gen !== 'default') return gen
-  return isNvidiaGpu() ? 'dlss' : 'xess'
-}
-
+/** On the Strix branch only FSR/FFX frame generation is supported. */
 function frameGenerationOptions(): SegmentedOption[] {
-  const gen = effectiveFrameGenerator()
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
-  )
-}
-
-/** DLSS frame generation needs an NVIDIA RTX card; FSR and XeSS stay open. */
-function frameGeneratorOptions(): SegmentedOption[] {
-  if (isNvidiaGpu()) return segmentedTitleControls.frame_generator
-  return segmentedTitleControls.frame_generator.map(opt =>
-    opt.value === 'dlss' ? { ...opt, disabled: true, title: 'Needs an NVIDIA GeForce RTX card.' } : opt,
-  )
-}
-
-/**
- * On a card known not to be NVIDIA's, turn off what only runs there:
- * Ray Reconstruction and DLSS INT8, and DLSS frame generation (to XeSS).
- * An unread card is left alone so a later read cannot undo nothing.
- */
-function dropNvidiaOnlySettings(): void {
-  if (!hardware?.gpu || isNvidiaGpu()) return
-  if (config?.launch && config.launch.dlssInt8 !== 'off') {
-    config.launch.dlssInt8 = 'off'
-    void saveConfig('DLSS INT8: Off (needs NVIDIA)').catch(() => undefined)
-  }
-  if (!config?.paths?.dataDir) return
-  if (settingValue('ray_reconstruction') === 'on') {
-    saveTitleSetting('ray_reconstruction', 'off', 'Ray Reconstruction (needs NVIDIA)')
-  }
-  if (settingValue('frame_generator') === 'dlss') {
-    saveTitleSetting('frame_generator', 'xess', 'Frame generator (DLSS needs NVIDIA)')
-  }
+  return segmentedTitleControls.frame_generation
 }
 
 function larpRootDir(): string {
@@ -352,30 +294,6 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
-function dlssFgStackState(): {
-  checked: boolean
-  dlssReady: boolean
-  streamlineReady: boolean
-  mfgReady: boolean
-  missingIds: string[]
-} {
-  if (!runtimesChecked || packages.length === 0) {
-    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
-  }
-  const ok = (id: string) => {
-    const p = packages.find(pkg => pkg.id === id)
-    return !!p && p.status !== 'Missing'
-  }
-  const dlssReady = ok('dlss')
-  const streamlineReady = ok('streamline')
-  const mfgReady = ok('mfg')
-  const missingIds: string[] = []
-  if (!dlssReady) missingIds.push('dlss')
-  if (!streamlineReady) missingIds.push('streamline')
-  if (!mfgReady) missingIds.push('mfg')
-  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
-}
-
 const LOCKED_GRAPHICS_KEYS = new Set<string>([
   ...graphicsTabFields.filter(k => k !== 'perfOverlay' && k !== 'hidePipelineBanner'),
   ...postfxFields,
@@ -388,17 +306,8 @@ function isGraphicsLocked(): boolean {
   return !config?.launch?.graphicsOverride
 }
 
-function isDriverBlocked(): boolean {
-  return Boolean(hardware && hardware.vendorId === 0x1002 && !hardware.amdDriverOk)
-}
-
-function maxUnlockedRank(): number {
-  const id = hardware?.maxPreset ?? 'low'
-  return presets.find(p => p.id === id)?.rank ?? 0
-}
-
 function activePresetId(): string {
-  return config?.launch?.graphicsPreset || hardware?.maxPreset || 'low'
+  return config?.launch?.graphicsPreset || 'high'
 }
 
 function formatPresetSummary(tier: TierSpec): string {
@@ -410,73 +319,35 @@ function formatPresetSummary(tier: TierSpec): string {
   return `${consoleLabel} · ${resLabel} · ${upLabel} · ${fgLabel}${texLabel}`
 }
 
-function formatTierRequirement(tier: TierSpec): string {
-  if (tier.minVramGb === 0 && tier.minRamGb === 0) {
-    return t('Any hardware (fallback)')
-  }
-  return t('Requires {0} GB VRAM · {1} GB RAM', tier.minVramGb, tier.minRamGb)
-}
-
-function renderDriverBlockedBanner(): string {
-  if (!isDriverBlocked() || !hardware) return ''
-  const detected = hardware.amdDriver ? `Adrenalin ${hardware.amdDriver}` : t('Unknown')
-  return `
-    <div class="driver-block-banner" role="alert">
-      <div class="driver-block-copy">
-        <div class="driver-block-title">
-          <span class="dot danger"></span>
-          <strong>${esc(t('AMD Driver Update Required (Adrenalin {0}+)', hardware.minAmdDriver))}</strong>
-        </div>
-        <p class="driver-block-desc">${esc(
-          t(
-            'Detected: {0}. Launching is blocked until you update to AMD Adrenalin {1} or newer (cannot be bypassed by Override).',
-            detected,
-            hardware.minAmdDriver,
-          ),
-        )}</p>
-      </div>
-      <div class="driver-block-actions">
-        <button type="button" class="btn sm primary" data-action="open-link" data-link="amd-driver">
-          ${icons.download}<span>${esc(t('Get Latest AMD Driver'))}</span>
-        </button>
-      </div>
-    </div>`
+function formatTierRequirement(_tier: TierSpec): string {
+  return t('Strix Halo preset')
 }
 
 function renderPresetSelectorCard(compact = false): string {
   if (!presets.length) return ''
   const activeId = activePresetId()
-  const maxRank = maxUnlockedRank()
   const overrideOn = Boolean(config?.launch?.graphicsOverride)
-  const vramGb = hardware?.vramBytes != null ? Math.round(hardware.vramBytes / 1024 ** 3) : null
   const ramGb = hardware?.ramBytes != null ? Math.round(hardware.ramBytes / 1024 ** 3) : null
   const hwParts = [
     hardware?.gpu ? compactGpuName(hardware.gpu) : null,
-    vramGb != null ? `${vramGb} GB VRAM` : null,
     ramGb != null ? `${ramGb} GB RAM` : null,
-    hardware?.amdDriver ? `Adrenalin ${hardware.amdDriver}` : null,
+    hardware?.os || null,
   ].filter(Boolean)
 
   const cardsHtml = presets
     .map(tier => {
-      const unlocked = tier.rank <= maxRank
-      const locked = !unlocked && !overrideOn
       const selected = tier.id === activeId
       const stateBadge = selected
         ? `<span class="preset-badge is-active">${esc(t('Active'))}</span>`
-        : locked
-          ? `<span class="preset-badge is-locked">${esc(t('Locked'))}</span>`
-          : !unlocked && overrideOn
-            ? `<span class="preset-badge is-override">${esc(t('Override'))}</span>`
-            : `<span class="preset-badge">${esc(t('Unlocked'))}</span>`
+        : `<span class="preset-badge">${esc(t('Unlocked'))}</span>`
       return `
         <button type="button"
-          class="preset-card${selected ? ' is-selected' : ''}${locked ? ' is-locked' : ''}"
+          class="preset-card${selected ? ' is-selected' : ''}"
           data-action="select-preset"
           data-preset="${esc(tier.id)}"
           aria-pressed="${selected}"
-          ${locked || presetApplying ? ' disabled' : ''}
-          title="${esc(locked ? formatTierRequirement(tier) : formatPresetSummary(tier))}">
+          ${presetApplying ? ' disabled' : ''}
+          title="${esc(formatPresetSummary(tier))}">
           <div class="preset-card-top">
             <span class="preset-card-name">${esc(t(tier.label))}</span>
             ${stateBadge}
@@ -503,13 +374,13 @@ function renderPresetSelectorCard(compact = false): string {
             <h3 class="preset-panel-title">${esc(t('Graphics Quality Preset'))}</h3>
             <span class="preset-mode-pill ${overrideOn ? 'is-override' : 'is-locked'}">
               <span class="dot ${overrideOn ? 'warn' : 'ok'}"></span>
-              <span>${esc(overrideOn ? t('Override Active') : t('Hardware Locked'))}</span>
+              <span>${esc(overrideOn ? t('Override Active') : t('Preset Locked'))}</span>
             </span>
           </div>
           <p class="preset-panel-desc">${esc(
             overrideOn
-              ? t('Override is active: all quality tiers and individual graphics settings are unlocked. Stability issues may occur.')
-              : t('Higher quality tiers unlock automatically based on your VRAM and RAM. Individual graphics settings are locked to ensure consistent stability.'),
+              ? t('Override is active: individual graphics settings are unlocked. Stability issues may occur.')
+              : t('Presets are tuned for Strix Halo / Linux-Wine defaults. Individual graphics settings are locked for a consistent baseline.'),
           )}</p>
           ${hwParts.length ? `<div class="preset-hw-line">${esc(hwParts.join(' · '))}</div>` : ''}
         </div>
@@ -550,11 +421,8 @@ function renderOverrideModal(): void {
         <p>${esc(t('Are you sure you want to force-unlock graphics presets and individual settings?'))}</p>
         <p class="override-modal-warn">${esc(
           t(
-            'Warning: Forcing higher quality settings than your VRAM/RAM supports or modifying locked graphics parameters has a high probability of causing out-of-memory crashes, GPU driver resets (0x887A0006), black textures, or severe stuttering.',
+            'Warning: Modifying locked graphics parameters has a high probability of causing out-of-memory crashes, GPU device resets, black textures, or severe stuttering.',
           ),
-        )}</p>
-        <p class="override-modal-note">${esc(
-          t('Note: Override does not bypass the minimum AMD Adrenalin driver version requirement ({0}+).', hardware?.minAmdDriver ?? '26.11.2'),
         )}</p>
       </div>
       <div class="override-modal-foot">
@@ -583,7 +451,6 @@ async function applyGraphicsPreset(
     config = reply.config
     values = reply.settings
     pendingSettingWrites = {}
-    dropNvidiaOnlySettings()
     if (tab === 'Play') {
       renderPane()
     } else if (tab === 'Settings') {
@@ -606,9 +473,6 @@ async function applyGraphicsPreset(
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
-  if ((key === 'ray_reconstruction' || key === 'dlssInt8') && !isNvidiaGpu()) {
-    return { disabled: true, offHint: 'Needs an NVIDIA GeForce RTX card.' }
-  }
   if (isGraphicsLocked() && (LOCKED_GRAPHICS_KEYS.has(key) || definitions.get(key)?.advanced)) {
     return {
       disabled: true,
@@ -616,33 +480,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   const up = settingValue('upscaler')
-  const fg = settingValue('frame_generation')
-  const fgOff = fg === 'default' || fg === 'off'
-  const gen = effectiveFrameGenerator()
-
-  if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
-    if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
-  }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
-    }
-  }
-  if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).' }
-    }
-    const sharp = settingValue('upscaler_sharpening')
-    if (sharp === 'off') {
-      return { disabled: true, offHint: 'Turn on Upscaler Sharpening above to choose RCAS or CAS.' }
-    }
-  }
-  if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
-  }
-  if (key === 'useMfgUnlocker') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+  if ((key === 'upscaler_mode' || key === 'upscaler_sharpening') && up === 'off') {
+    return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
   return { disabled: false }
 }
@@ -659,59 +498,25 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
 function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
   const isPagefileOom = /os error 1455|virtual memory \/ pagefile|paging file is too small/i.test(raw)
   const isGpuReset = /0x887a000[567]|gpu driver reset|device removed/i.test(raw)
-  const isVramOrOom = !isPagefileOom && /0xc0000409|out of vram/i.test(raw)
-  const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver' && c.id !== 'cachedrive')
-  const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
-
-  const actions: NoticeAction[] = []
-  if (missingFixes.length > 0) {
-    actions.push({ label: `Apply missing fixes (${missingFixes.length})`, action: 'setup-apply-all', primary: true })
-    actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
-  }
+  const isOom = !isPagefileOom && /0xc0000409|out of (vram|memory)/i.test(raw)
+  const actions: NoticeAction[] = [{ label: 'Open Logs Folder', action: 'open-logs' }]
 
   if (isPagefileOom) {
-    const pf = setupChecks.find(c => c.id === 'pagefile')
-    if (pf?.fix) {
-      return {
-        text: `Windows ran out of virtual memory / pagefile (os error 1455): ${pf.detail} Click below to set your pagefile to System Managed, then restart Windows.`,
-        actions: [
-          { label: 'Set Pagefile to System Managed', action: 'setup-apply-all', primary: true },
-          { label: 'Open PC Setup', action: 'notice-open-setup' },
-          { label: 'Open Logs Folder', action: 'open-logs' },
-        ],
-      }
-    }
-    const detail = pf?.status === 'warn' ? ` ${pf.detail}` : ' Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.'
     return {
-      text: `Windows ran out of virtual memory / pagefile (os error 1455): Commit limit was exhausted.${detail}`,
-      actions: [
-        { label: 'Open PC Setup', action: 'notice-open-setup' },
-        { label: 'Open Logs Folder', action: 'open-logs' },
-      ],
+      text: 'The Windows host/host Wine prefix ran out of commit or pagefile space (os error 1455). Free up disk space or enlarge the Wine/Windows pagefile, then retry.',
+      actions,
     }
   }
 
-  if (isGpuReset || isVramOrOom) {
+  if (isGpuReset || isOom) {
     const code = /0x887a0006/i.test(raw)
       ? '0x887A0006'
       : /0x887a0007/i.test(raw)
         ? '0x887A0007'
-        : isVramOrOom
+        : isOom
           ? '0xC0000409'
           : '0x887A0005'
-    const prefix = isVramOrOom
-      ? `Out of VRAM / memory (${code})`
-      : `GPU Driver Reset / Device Removed (${code})`
-
-    if (missingFixes.length > 0) {
-      const names = missingFixes.map(c => c.title).join(', ')
-      return {
-        text: `${prefix}: ${missingFixes.length} PC Setup ${missingFixes.length === 1 ? 'fix is' : 'fixes are'} not applied yet (${names}). Apply them below and try again.`,
-        actions: [...actions, { label: 'Open Logs Folder', action: 'open-logs' }],
-      }
-    }
-
-    // All PC Setup fixes are already applied — only suggest settings not yet lowered.
+    const prefix = isOom ? `Out of memory (${code})` : `GPU Driver Reset / Device Removed (${code})`
     const tips: string[] = []
     const tex = String(settingValue('texture_detail') ?? 'default').toLowerCase()
     if (tex === 'default' || tex === 'full' || tex === '0') tips.push('lower Texture Detail (-1 or -2)')
@@ -721,25 +526,18 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
     if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
       tips.push('lower Upscaler Mode to Balanced or Performance')
     }
-    if (config.launch.console === 'series-x') {
-      tips.push('try Series S profile to cut VRAM usage')
-    }
-    if (warnings.length > 0) {
-      tips.push(`check ${warnings.map(w => w.title).join(', ')} in PC Setup`)
-    }
-    tips.push('close browsers and overlays (Discord, GeForce Experience, RivaTuner)')
-
-    const nextStep = tips.length > 0 ? `To reduce GPU memory pressure: ${tips.join('; ')}.` : ''
+    if (config.launch.console === 'series-x') tips.push('try the Series S preset')
+    tips.push('close browsers and overlays')
+    const nextStep = `To reduce memory pressure: ${tips.join('; ')}.`
     return {
-      text: `${prefix}: your PC Setup checks already pass. ${nextStep} If it keeps happening, share your logs from Open Logs Folder.`,
+      text: `${prefix}: ${nextStep} If it keeps happening, share your logs from Open Logs Folder.`,
       actions: [
         { label: 'Open Graphics Settings', action: 'notice-open-graphics', primary: true },
-        { label: 'Open Logs Folder', action: 'open-logs' },
+        ...actions,
       ],
     }
   }
 
-  actions.push({ label: 'Open Logs Folder', action: 'open-logs' })
   return { text: raw, actions }
 }
 
@@ -843,15 +641,6 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
-
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
-    const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
-      values.frame_generation = '2x'
-      pendingSettingWrites.frame_generation = '2x'
-    }
-  }
 
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
@@ -963,7 +752,7 @@ function getTopbarSubtitle(): string {
         ? `VODKA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
         : 'Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.'
     case 'Setup':
-      return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
+      return t('Windows-era PC checks are disabled on the Strix Halo branch. Use the Linux/Wine setup docs; save import remains available here.')
     case 'Settings':
       return t('Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.')
     case 'Mods': {
@@ -980,7 +769,7 @@ function getTopbarSubtitle(): string {
       const verified = packages.filter(p => p.status === 'Verified').length
       return runtimesChecked
         ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        : 'Signed runtimes & FSR/FFX'
     }
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
@@ -1004,8 +793,6 @@ function updateTopbarLiveChip(): void {
             ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
         label.textContent = `Shaders${pct}`
-      } else {
-        label.textContent = 'NV Profile…'
       }
     }
   } else if (runtimeBusy) {
@@ -1085,8 +872,6 @@ function updateChrome(): void {
             ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
         statusText.textContent = `Shaders${pct}`
-      } else {
-        statusText.textContent = 'NV Profile…'
       }
     } else if (starting) {
       statusDot.classList.add('live')
@@ -1100,9 +885,6 @@ function updateChrome(): void {
     } else if (process?.failed) {
       statusDot.classList.add('danger')
       statusText.textContent = 'Last run failed'
-    } else if (isDriverBlocked()) {
-      statusDot.classList.add('danger')
-      statusText.textContent = t('AMD driver update required')
     } else if (ready) {
       statusDot.classList.add('ok')
       statusText.textContent = 'Ready to play'
@@ -1122,7 +904,6 @@ function updateChrome(): void {
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
     const isRunning = !!process?.active
-    const driverBlocked = isDriverBlocked()
     const label = isRunning
       ? stopping
         ? process?.kind === 'play' ? t('Stopping…') : t('Canceling…')
@@ -1132,12 +913,8 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || driverBlocked))
-    quickLaunch.title = !isRunning && driverBlocked
-      ? t('Update AMD Adrenalin driver to {0}+ before launching', hardware?.minAmdDriver ?? '26.11.2')
-      : !isRunning && !ready
-        ? 'Finish setup on the Play page first'
-        : ''
+    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Play page first' : ''
   }
 
   updateHeroButtons()
@@ -1146,15 +923,10 @@ function updateChrome(): void {
   drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    const kind = btn.dataset.process
-    const driverBlocked = (kind === 'play' || kind === 'shaders') && isDriverBlocked()
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe || driverBlocked
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
-  }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
 }
 
@@ -1407,98 +1179,9 @@ function renderFirstRunSetup(): string {
     </section>`
 }
 
-function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
-  const stack = dlssFgStackState()
-  const fgVal = settingValue('frame_generation')
-  const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = effectiveFrameGenerator()
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
-
-  if (!stack.checked) return ''
-
-  if (stack.streamlineReady && stack.mfgReady) {
-    const enabled = config.launch.useMfgUnlocker
-    return `
-      <div class="mfg-inline-bar">
-        <div class="mfg-inline-info">
-          <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
-          <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
-              enabled
-                ? usingDlssFg
-                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
-                : 'Installed but turned off'
-            }</span>
-          </span>
-        </div>
-        <div class="mfg-inline-actions">
-          ${
-            !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
-              : ''
-          }
-          <label class="switch" title="Toggle built-in MFG-Unlocker">
-            <input type="checkbox" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
-        </div>
-      </div>`
-  }
-
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>Install &amp; Unlock</span>
-        </button>
-      </div>
-    </div>`
-}
-
-function renderXessBannerOnPlay(): string {
-  if (!runtimesChecked) return ''
-  const up = settingValue('upscaler')
-  const fg = settingValue('frame_generation')
-  const fgActive = fg !== 'default' && fg !== 'off'
-  const gen = effectiveFrameGenerator()
-  const wantsXess = up === 'xess' || (fgActive && gen === 'xess')
-  if (!wantsXess) return ''
-  const missing = packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
-  if (!missing) return ''
-  const unavailable = !config.paths.larpExe
-  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>Intel XeSS 3.0.2 Runtime Required</strong>
-          <span class="mfg-inline-sub">Download verified Intel XeSS SR + Frame Gen + XeLL DLLs in one click.</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-runtime="xess" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-          ${icons.download}<span>Install XeSS</span>
-        </button>
-      </div>
-    </div>`
-}
-
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
-  const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
   const locked = isGraphicsLocked()
 
   const row = (label: string, hint: string, control: string): string => `
@@ -1530,22 +1213,15 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
-          : !fgOff && gen === 'fsr'
-            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : 'Inserts generated frames between rendered ones.',
-        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions(), locked) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, frameGeneratorOptions(), locked || fgOff),
+        'AMD FSR/FFX inserts 1 generated frame (2×).',
+        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions(), locked),
       )}
       ${row(
         'FPS cap',
         'Highest frame rate the game runs at.',
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate, locked),
       )}
-    </div>
-    ${renderXessBannerOnPlay()}
-    ${renderMfgBannerOnPlay()}`
+    </div>`
 }
 
 function updateQuickGraphics(): void {
@@ -1556,8 +1232,8 @@ function updateQuickGraphics(): void {
 
 function renderFactsBarInner(): string {
   const gpuShort = compactGpuName(hardware?.gpu)
-  const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
-  const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
+  const ram = hardware?.ramBytes != null ? formatBytes(hardware.ramBytes) : ''
+  const gpuLine = ram ? `${gpuShort} · ${ram} RAM` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
   const verifiedCount = coreRuntimes().filter(p => p.status === 'Verified').length
   const totalCount = coreRuntimes().length || CORE_RUNTIME_IDS.size
@@ -1592,7 +1268,6 @@ function renderPlay(): string {
   if (!ready) {
     return `
       <div class="play-stack">
-        ${renderDriverBlockedBanner()}
         ${renderFirstRunSetup()}
         <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
       </div>`
@@ -1600,7 +1275,6 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
-      ${renderDriverBlockedBanner()}
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
@@ -1678,11 +1352,7 @@ function renderTitleSettingRow(def: Definition): string {
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
     const segOptions =
-      def.key === 'frame_generation'
-        ? frameGenerationOptions()
-        : def.key === 'frame_generator'
-          ? frameGeneratorOptions()
-          : segmentedTitleControls[def.key]
+      def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(
@@ -1736,50 +1406,11 @@ function renderTitleSettingRow(def: Definition): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
-  const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
+  const id = 'option-' + field.key
   const val = config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
-
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
-  let extraAction = ''
-
-  if (field.key === 'useMfgUnlocker' && !dim.disabled) {
-    const stack = dlssFgStackState()
-    if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
-      } else {
-        desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
-        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
-      }
-    }
-  }
-
-  if (field.control === 'dll') {
-    const strVal = String(val ?? '')
-    return `
-      <div class="setting-row is-path-row ${modified ? 'is-modified' : ''}" data-row-key="${esc(field.key)}">
-        <div class="setting-path-head">
-          <div class="setting-info">
-            <div class="setting-label-row">
-              <label class="setting-label" for="${id}">${esc(field.label)}</label>
-              <span class="mod-dot" title="Modified from default"></span>
-            </div>
-            <p class="setting-desc">${esc(desc)}</p>
-          </div>
-          <button type="button" class="btn sm icon-only ghost revert-btn"
-            data-revert-kind="option" data-revert-key="${esc(field.key)}"
-            title="Clear ${esc(field.label)}" aria-label="Clear ${esc(field.label)}">${icons.revert}</button>
-        </div>
-        <div class="path-input-group">
-          <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="Auto · uses built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
-          ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="Clear override" aria-label="Clear override">${icons.close}</button>` : ''}
-          <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>Browse</span></button>
-        </div>
-      </div>`
-  }
+  const desc = dim.disabled && dim.offHint ? dim.offHint : field.description
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
@@ -1803,7 +1434,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'toggle') {
     controlHtml = `
-      ${extraAction}
       <label class="switch">
         <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${val ? ' checked' : ''}${dim.disabled ? ' disabled' : ''}>
         <span class="switch-track"></span>
@@ -1881,72 +1511,18 @@ function renderFieldByKey(key: string): string {
 }
 
 function renderUpscalingCallout(): string {
-  const nvidia = isNvidiaGpu()
-  const stack = dlssFgStackState()
-
-  if (!nvidia) {
-    return `
-      <div class="callout" role="note">
-        <div class="callout-body">
-          <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text">
-            <strong>Recommended for AMD:</strong> <strong>FSR Ultra Quality</strong> with sharpening 0.3, a <strong>60 fps</strong> cap (the game's own is 30), frame generation off. FSR 2× frame generation can be turned on afterwards; on some cards it costs more than it gives.
-          </p>
-        </div>
-        <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply Recommended</button>
-        </div>
-      </div>`
-  }
-
-  const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
   return `
     <div class="callout" role="note">
       <div class="callout-body">
-        <span class="callout-icon">${icons.spark}</span>
+        <span class="callout-icon">${icons.info}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>Recommended for Strix Halo:</strong> <strong>FSR Ultra Quality</strong> with sharpening 0.3, a <strong>60 fps</strong> cap (the game's own is 30), FSR/FFX frame generation off. FSR 2× frame generation can be turned on afterwards; on some scenes it costs more than it gives.
         </p>
       </div>
       <div class="callout-actions">
-        ${
-          needsInstall
-            ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install DLSS FG + MFG</span></button>`
-            : ''
-        }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply Recommended</button>
       </div>
     </div>`
-}
-
-function renderDlssRuntimeCallouts(): string {
-  if (!runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
-  const fg = settingValue('frame_generation')
-  const fgActive = fg !== 'default' && fg !== 'off'
-  const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && effectiveFrameGenerator() === 'xess')
-  const features = [
-    { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
-    { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
-    { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
-  ]
-  const unavailable = !config.paths.larpExe
-  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
-  return features
-    .filter(({ enabled, id }) => enabled && packages.some(pkg => pkg.id === id && pkg.status === 'Missing'))
-    .map(({ id, label }) => `
-      <div class="callout" role="note">
-        <div class="callout-body">
-          <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text">Install the <strong>${esc(label)}</strong> runtime to use this setting.</p>
-        </div>
-        <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-runtime="${esc(id)}" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-            ${icons.download}<span>Install ${esc(label)}</span>
-          </button>
-        </div>
-      </div>`)
-    .join('')
 }
 
 function formatKeyLabel(token: string): string {
@@ -2608,7 +2184,6 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
-      ${renderDriverBlockedBanner()}
       ${renderPresetSelectorCard(false)}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
@@ -2626,7 +2201,6 @@ function drawSettingsTabContent(): void {
     host.innerHTML = `
       ${renderLockedNoticeBanner()}
       ${renderUpscalingCallout()}
-      ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
     return
   }
@@ -2652,31 +2226,9 @@ function drawSettingsTabContent(): void {
       </div>
       ${renderAppearanceSection()}
       <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
+        <h3 class="adv-section-title">${esc(t('Paths'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-          <div class="setting-row">
-            <div class="setting-info">
-              <div class="setting-label-row">
-                <span class="setting-label">${esc(t('Windows Defender Cache Exclusion'))}</span>
-              </div>
-              <p class="setting-desc">${esc(t('Excludes the shader cache folder (and AMD DxCache) from Windows Defender real-time scanning to speed up shader compilation (asks for admin rights once).'))}</p>
-            </div>
-            <div class="setting-control-cell">
-              <button type="button" class="btn sm" data-action="add-defender-exclusion">${icons.shieldCheck}<span>${esc(t('Add Defender Exclusions'))}</span></button>
-            </div>
-          </div>
-          <div class="setting-row">
-            <div class="setting-info">
-              <div class="setting-label-row">
-                <span class="setting-label">${esc(t('NVIDIA Driver Shader Profile'))}</span>
-              </div>
-              <p class="setting-desc">${t('Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).')}</p>
-            </div>
-            <div class="setting-control-cell">
-              <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${esc(t('Apply NV Profile'))}</span></button>
-            </div>
-          </div>
         </div>
       </div>`
     updateChrome()
@@ -2708,7 +2260,7 @@ function drawSettingsTabContent(): void {
 
   const engineHtml = filterKeys(advancedEngineFields, 'engine performance tuning')
   const overridesHtml =
-    filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') +
+    filterKeys(advancedOverrideFields, 'overrides entitlements') +
     (matches('shader replacements folder override', 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
 
   const advancedDefs = [...definitions.values()].filter(def => def.advanced)
@@ -3325,10 +2877,10 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">Verified Runtimes</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span>${verifiedCount}/${packages.length || 4} Verified</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -3786,7 +3338,6 @@ async function refreshSettings(report = false): Promise<void> {
     if (request !== settingsRequest) return
     const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
     values = snapshot
-    dropNvidiaOnlySettings()
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
       else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
@@ -3797,25 +3348,24 @@ async function refreshSettings(report = false): Promise<void> {
   }
 }
 
-async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<void> {
-  const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+async function changePath(key: keyof Paths, value: string): Promise<void> {
+  const previous = config.paths[key]
   if (value === previous) return
   const input = el<HTMLInputElement>('path-' + key)
   try {
     await invoke<void>('check_path', { key, path: value })
     if (key === 'dataDir') await flushSettingWrites()
-    if (key === 'mfgUnlocker') config.launch.mfgUnlocker = value
-    else config.paths[key] = value
+    config.paths[key] = value
     if (input) input.value = input.title = value
     setNotice()
-    await saveConfig(key === 'mfgUnlocker' ? 'Custom MFG DLL' : pathFields.find(f => f.key === key)?.label)
+    await saveConfig(pathFields.find(f => f.key === key)?.label)
 
     if (key === 'dataDir') {
       settingsRequest++
       values = {}
       await refreshSettings()
       if (previous) {
-        setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
+        setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use Setup → Import saves if you want to copy them here.`)
       }
     }
     if (key === 'bindings' || key === 'gameDir') {
@@ -3832,19 +3382,19 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
   } catch (error) {
-    if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
+    if (input && config.paths[key] === previous) {
       input.value = previous
     }
     setNotice(error, true)
   }
 }
 
-async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
+async function pickPath(key: keyof Paths): Promise<void> {
   const field = pathFields.find(f => f.key === key)
-  const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
-  const current = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+  const ext = field?.ext
+  const current = config.paths[key]
   const chosen = await open({
-    title: 'Select ' + (field?.label ?? 'MFG-Unlocker DLL'),
+    title: 'Select ' + (field?.label ?? key),
     directory: !ext,
     multiple: false,
     defaultPath: current || undefined,
@@ -3868,11 +3418,7 @@ const RESERVED_ENV_KEYS = new Set([
   'LARP_DATA_DIR',
   'LARP_CACHE_DIR',
   'LARP_SHADER_REPLACE',
-  'LARP_MFG_UNLOCKER',
-  'LARP_DLSS_PATH',
   'LARP_FSR_PATH',
-  'LARP_XESS_PATH',
-  'LARP_STREAMLINE_DIR',
   'LARP_MNK_BINDINGS',
 ])
 
@@ -4009,7 +3555,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
+    setNotice('Installed and verified runtimes.')
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -4139,37 +3685,19 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
-    pendingSettingWrites.upscaler = 'dlss'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'dlss'
-    pendingSettingWrites.reflex = 'on'
-    values.upscaler = 'dlss'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'dlss'
-    values.reflex = 'on'
-    void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
-  } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'ultra quality'
-    pendingSettingWrites.upscaler_sharpening = '0.3'
-    pendingSettingWrites.frame_generation = 'off'
-    // Auto: XeSS frame generation where its files are, else FSR.
-    pendingSettingWrites.frame_generator = 'default'
-    pendingSettingWrites.frame_rate = '60'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'ultra quality'
-    values.upscaler_sharpening = '0.3'
-    values.frame_generation = 'off'
-    delete values.frame_generator
-    values.frame_rate = '60'
-    void flushSettingWrites('FSR Ultra Quality, sharpening 0.3, 60 fps cap, frame generation off')
-  }
+  pendingSettingWrites.upscaler = 'fsr'
+  pendingSettingWrites.upscaler_mode = 'ultra quality'
+  pendingSettingWrites.upscaler_sharpening = '0.3'
+  pendingSettingWrites.frame_generation = 'off'
+  pendingSettingWrites.frame_generator = 'fsr'
+  pendingSettingWrites.frame_rate = '60'
+  values.upscaler = 'fsr'
+  values.upscaler_mode = 'ultra quality'
+  values.upscaler_sharpening = '0.3'
+  values.frame_generation = 'off'
+  values.frame_generator = 'fsr'
+  values.frame_rate = '60'
+  void flushSettingWrites('FSR Ultra Quality, sharpening 0.3, 60 fps cap, frame generation off')
   refreshSettingsViewPreservingFocus()
 }
 
@@ -4262,133 +3790,27 @@ async function resetActiveSettingsTab(): Promise<void> {
  * PC Setup
  * ============================================================================ */
 
-let setupChecks: SetupCheck[] = []
 let setupLoading = false
 let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
 
-/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
-function recommendedPreset(): { console: string; texture: string } | null {
-  const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
-  if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
-  if (gb < 11) return { console: 'series-s', texture: 'default' }
-  return { console: 'series-x', texture: 'default' }
-}
-
 async function refreshSetup(): Promise<void> {
   if (setupLoading) return
   setupLoading = true
   if (tab === 'Setup') renderPane()
   try {
-    const [checks, saves] = await Promise.all([
-      invoke<SetupCheck[]>('pc_checks', {
-        config,
-        console: config.launch.console,
-        texture: settingValue('texture_detail'),
-      }),
-      config.paths.dataDir
-        ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
-        : Promise.resolve([] as SaveSource[]),
-    ])
-    setupChecks = checks
+    const saves = config.paths.dataDir
+      ? await invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
+      : ([] as SaveSource[])
     saveSources = saves
   } catch (error) {
     setNotice(error, true)
   } finally {
     setupLoading = false
     if (tab === 'Setup') renderPane()
-    updateSetupBadge()
   }
-}
-
-function updateSetupBadge(): void {
-  const badge = el('nav-badge-setup')
-  if (!badge) return
-  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn').length
-  badge.hidden = problems === 0
-  badge.textContent = String(problems)
-}
-
-async function applySetupFix(id: string): Promise<boolean> {
-  setupBusy = id
-  if (tab === 'Setup') renderPane()
-  try {
-    if (id === 'preset') {
-      const preset = recommendedPreset()
-      if (preset) {
-        if (config.launch.console !== preset.console) {
-          config.launch.console = preset.console
-          await saveConfig('Console: Series S')
-        }
-        dropNativeOnSeriesS()
-        if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
-          saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
-          await flushSettingWrites('Recommended settings')
-        }
-      }
-      setupResults[id] = 'Recommended settings applied.'
-    } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
-    } else if (id === 'driver') {
-      await invoke<void>('open_link', { name: hardware?.vendorId === 0x1002 ? 'amd-driver' : 'nvidia-driver' })
-    } else if (id === 'cachedrive') {
-      const before = config.paths.cacheDir
-      await pickPath('cacheDir')
-      if (config.paths.cacheDir !== before) {
-        setupResults[id] = t('Shader cache folder updated to {0}.', config.paths.cacheDir)
-      }
-    } else {
-      setupResults[id] = await invoke<string>('pc_fix', { config, id })
-    }
-    return true
-  } catch (error) {
-    setupResults[id] = String(error)
-    return false
-  } finally {
-    setupBusy = null
-  }
-}
-
-async function applyAllSetupFixes(): Promise<void> {
-  // Links (AMD notice, driver page) and interactive folder pickers (cachedrive) stay on their own buttons.
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver' && c.id !== 'cachedrive')
-  for (const check of fixable) await applySetupFix(check.id)
-  await refreshSetup()
-  const reboot = fixable.some(c => c.reboot)
-  setNotice(reboot ? 'Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.' : 'Recommended fixes applied.')
-}
-
-function renderSetupRow(check: SetupCheck): string {
-  const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
-  const label = check.status === 'ok' ? 'OK' : check.status === 'bad' ? t('Fix needed') : check.status === 'warn' ? t('Recommended') : t('Info')
-  const busy = setupBusy === check.id
-  const result = setupResults[check.id]
-  const flags = [check.admin ? t('asks for admin') : '', check.reboot ? t('needs a restart') : ''].filter(Boolean).join(' · ')
-  return `
-    <article class="runtime-row setup-row" data-status="${esc(check.status)}">
-      <div class="runtime-info">
-        <div class="runtime-title-line">
-          <span class="dot ${dot}"></span>
-          <h2 class="runtime-title">${esc(t(check.title))}</h2>
-          <span class="runtime-tag setup-tag-${esc(check.status)}">${esc(label)}</span>
-        </div>
-        <p class="runtime-detail">${esc(t(check.detail))}</p>
-        ${result ? `<p class="runtime-files-note">${esc(t(result))}</p>` : ''}
-      </div>
-      <div class="runtime-actions">
-        ${
-          check.fix
-            ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
-                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? t('Applying…') : t(check.fix))}</span>
-              </button>`
-            : ''
-        }
-        ${flags && check.fix ? `<span class="setup-flags">${esc(flags)}</span>` : ''}
-      </div>
-    </article>`
 }
 
 function renderSaves(): string {
@@ -4434,33 +3856,26 @@ function renderSaves(): string {
 }
 
 function renderSetup(): string {
-  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver' && c.id !== 'cachedrive')
-  const needsAdmin = fixable.some(c => c.admin)
-  const list = setupChecks.length
-    ? setupChecks.map(renderSetupRow).join('')
-    : `<div class="empty-state">${setupLoading ? 'Checking your PC…' : 'Press Recheck to check your PC.'}</div>`
   return `
     <div class="runtimes-stack">
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">PC Setup</span>
+            <span class="card-title">PC Setup (out of scope)</span>
             <span class="readiness-pill">
-              <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
-              <span>${setupLoading ? 'Checking…' : problems.length ? `${problems.length} to look at` : setupChecks.length ? 'All good' : 'Not checked'}</span>
+              <span class="dot hollow"></span>
+              <span>Disabled on Strix branch</span>
             </span>
           </div>
-          <div class="runtimes-dir"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
-        </div>
-        <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>Recheck</span></button>
-          <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
-            ${icons.check}<span>${fixable.length ? `Apply all recommended (${fixable.length})` : 'Nothing to fix'}</span>
-          </button>
+          <div class="runtimes-dir"><span class="runtimes-dir-text">Windows driver, GPU scheduling, pagefile, Defender and dedicated-memory-preset checks were dGPU/Windows-era features and are disabled on the Strix Halo fork. Use the Linux/Wine workflow in docs/strix-halo-setup.md.</span></div>
         </div>
       </section>
-      <section class="card" aria-label="PC checks">${list}</section>
+      <section class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.info}</span>
+          <p class="callout-text"><strong>Unsupported here:</strong> Windows launcher/PC Setup automation, vendor driver gating, vendor upscalers/frame-generation unlocks and dGPU-specific presets. FSR/FFX and the Linux/Wine scripts remain the supported path.</p>
+        </div>
+      </section>
       ${renderSaves()}
     </div>`
 }
@@ -4489,24 +3904,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-notice':
       setNotice()
       break
-    case 'notice-open-setup':
-      selectTab('Setup')
-      break
     case 'notice-open-graphics':
       settingsTab = 'graphics'
       selectTab('Settings')
-      break
-    case 'add-defender-exclusion':
-      if (triggerBtn) triggerBtn.disabled = true
-      try {
-        const msg = await invoke<string>('pc_fix', { config, id: 'defender' })
-        setNotice(msg)
-        void refreshSetup()
-      } catch (error) {
-        setNotice(error, true)
-      } finally {
-        if (triggerBtn) triggerBtn.disabled = false
-      }
       break
     case 'hero-play':
     case 'topbar-launch':
@@ -4572,15 +3972,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
-    case 'install-dlss-fg': {
-      const stack = dlssFgStackState()
-      const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
-      await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
-        applyBestPreset()
-      }
-      break
-    }
     case 'reload-settings':
       await refreshSettings(true)
       break
@@ -4709,21 +4100,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'disable-override':
       await applyGraphicsPreset(activePresetId(), false, true)
-      break
-    case 'setup-recheck':
-      setupResults = {}
-      await refreshSetup()
-      break
-    case 'setup-fix': {
-      const id = triggerBtn?.dataset.fix ?? ''
-      if (id) {
-        await applySetupFix(id)
-        await refreshSetup()
-      }
-      break
-    }
-    case 'setup-apply-all':
-      await applyAllSetupFixes()
       break
     case 'saves-browse': {
       const chosen = await open({ title: 'Select your LarpCity folder', directory: true, multiple: false })
@@ -5025,9 +4401,9 @@ function wireEvents(): void {
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
       } else if (button.dataset.pick) {
-        await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
+        await pickPath(button.dataset.pick as keyof Paths)
       } else if (button.dataset.clearPath) {
-        await changePath(button.dataset.clearPath as keyof Paths | 'mfgUnlocker', '')
+        await changePath(button.dataset.clearPath as keyof Paths, '')
       } else if (button.dataset.process) {
         await launchProcess(button.dataset.process as ProcessKind)
       } else if (button.dataset.runtime) {
@@ -5057,8 +4433,6 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveTitleSetting(key, 'default')
           refreshSettingsViewPreservingFocus()
-        } else if (key === 'mfgUnlocker') {
-          await changePath('mfgUnlocker', '')
         } else {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
           setLaunchOptionValue(key as keyof LaunchOptions, defVal as string | number | boolean | null)
@@ -5099,7 +4473,7 @@ function wireEvents(): void {
       const idx = Number.parseInt(target.dataset.hookToggle, 10)
       if (!Number.isNaN(idx)) void toggleScriptHook(idx, (target as HTMLInputElement).checked)
     } else if (target.dataset.path) {
-      void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
+      void changePath(target.dataset.path as keyof Paths, target.value.trim())
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -5692,21 +5066,9 @@ async function main(): Promise<void> {
     void checkForUpdates(false)
   }, 1200)
 
-  // First start: open PC Setup once so new users see the recommended fixes.
-  let setupSeen = true
-  try {
-    setupSeen = localStorage.getItem('vodka.setupSeen') === '1'
-    localStorage.setItem('vodka.setupSeen', '1')
-  } catch {
-    // No storage: skip the first-run jump.
-  }
-  if (!setupSeen) selectTab('Setup')
-  else void refreshSetup()
-
   void invoke<Hardware>('hardware_info')
     .then(result => {
       hardware = result
-      dropNvidiaOnlySettings()
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()

@@ -66,8 +66,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     if !config.launch.graphics_override {
-        let max_tier = presets::Tier::from_id(hw.max_preset).unwrap_or(presets::Tier::Low);
-        let tier = presets::resolve_tier(&config.launch.graphics_preset, max_tier, false);
+        let tier = presets::resolve_tier(&config.launch.graphics_preset, false);
         let before = config.clone();
         presets::apply_to_launch(tier, &mut config.launch);
         if config != before {
@@ -99,9 +98,7 @@ fn apply_graphics_preset(
 ) -> Reply<PresetApplyReply> {
     let _lock = state.settings_io.lock().unwrap();
     reply((|| {
-        let hw = hardware::detect();
-        let max_tier = presets::Tier::from_id(hw.max_preset).unwrap_or(presets::Tier::Low);
-        let tier = presets::resolve_tier(&preset, max_tier, override_enabled);
+        let tier = presets::resolve_tier(&preset, override_enabled);
         config.launch.graphics_override = override_enabled;
         config.launch.graphics_preset = tier.id().to_owned();
         if !override_enabled || apply_preset_values {
@@ -320,33 +317,13 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
-    ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("amd-driver", "https://www.amd.com/en/support/download/drivers.html"),
 ];
 
-/// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
+/// The folder `vodka.exe` runs from (its runtimes, shader-replace, mods), or the
 /// launcher's own folder when vodka.exe is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
-}
-
-#[tauri::command]
-async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
-    let root = runtime_root(&state, &config);
-    let base = state.base.clone();
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &base, &console, &texture))
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
-    let root = runtime_root(&state, &config);
-    let base = state.base.clone();
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root, &base))
-        .await
-        .map_err(|error| error.to_string())?;
-    reply(result)
 }
 
 #[tauri::command]
@@ -552,8 +529,6 @@ fn main() {
             open_logs,
             zip_logs,
             open_link,
-            pc_checks,
-            pc_fix,
             find_saves,
             import_saves,
             list_mods,

@@ -601,6 +601,33 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// The host's whole physical memory in bytes. On a unified-memory APU this
+/// is the memory the title and the GPU share; unlike DXGI's local budget it
+/// does not move with the title's own allocations.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys)
+}
+
+/// Host RAM kept back from the title on Strix Halo.
+pub(crate) const KEEP_FREE_HOST: u64 = 8 << 30;
+/// The console's minimum share, used when the host is too small to infer one.
+const TITLE_AT_LEAST: u64 = 13 * (1 << 30) + (1 << 29);
+
+/// The title's share of unified host memory: total physical RAM less what the
+/// rest of the system is kept, floored at the console's budget. On an APU
+/// this is the RAM budget, distinct from DXGI's local-group budget for
+/// `D3D12_HEAP_TYPE_DEFAULT` allocations ([`Host::card_memory`]).
+pub(crate) fn unified_budget() -> u64 {
+    let Some(total) = total_physical_ram() else { return TITLE_AT_LEAST };
+    total.saturating_sub(KEEP_FREE_HOST).max(TITLE_AT_LEAST.min(total))
+}
+
 /// The commit headroom on the host in bytes: the memory the system could
 /// still hand out before the commit limit — RAM plus the pagefile — is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
@@ -634,6 +661,135 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         MODERATE_MS
     } else {
         NORMAL_MS
+    }
+}
+
+/// How long host copies of textures the title fills must have been idle to
+/// be let go, in milliseconds, and how many bytes of them go at most (the
+/// longest idle first): none but those of ten minutes while what is in use
+/// of the card (`used`) is under 80 % of its budget, else enough to come
+/// down to 76, 78 or 80 % of it.
+pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const GENTLE_MS: u64 = 4_000;
+    const ACTIVE_MS: u64 = 2_000;
+    const URGENT_MS: u64 = 1_200;
+    const GENTLE_CAP: u64 = 192 << 20;
+    const ACTIVE_CAP: u64 = 384 << 20;
+    const URGENT_CAP: u64 = 512 << 20;
+    if budget == 0 {
+        return (5_000, u64::MAX);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    if used < share(80) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share(86) {
+        (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
+    } else if used < share(92) {
+        (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
+    } else {
+        (URGENT_MS, (used - share(80)).min(URGENT_CAP))
+    }
+}
+
+/// What one look for host copies to let go does (`resource::let_go_idle`).
+pub(crate) struct Keep {
+    /// How long a host copy must have been idle to count as idle at all.
+    pub(crate) idle_ms: u64,
+    /// Bytes to give back to the card.
+    pub(crate) back: u64,
+    /// Bytes of room to make inside the host's memory (`u64::MAX`: none is
+    /// wanted, copies are kept for minutes).
+    pub(crate) room: u64,
+    /// How long a host copy must have been idle to go for that room: never
+    /// under `idle_ms`.
+    pub(crate) room_ms: u64,
+}
+
+/// The look's plan from the card's own memory (`Host::card_memory`), the
+/// heap host textures are cut from: `used` of `budget`, `kept` free for
+/// render targets not made yet, `coming_back` already let go and on its
+/// way to the card, `free` in our own texture blocks that still take
+/// textures, and whether more textures are admitted (`open`).
+pub(crate) fn vram_plan(
+    budget: u64,
+    used: u64,
+    kept: u64,
+    coming_back: u64,
+    free: u64,
+    open: bool,
+) -> Keep {
+    let settled = used.saturating_sub(coming_back);
+    let (idle_ms, back) = vram_keep(budget, settled + kept);
+    if back == u64::MAX {
+        return Keep {
+            idle_ms,
+            back: 0,
+            room: u64::MAX,
+            room_ms: idle_ms,
+        };
+    }
+    if !open {
+        let (idle_ms, room) = vram_keep(budget, used + kept);
+        return Keep {
+            idle_ms,
+            back,
+            room,
+            room_ms: idle_ms,
+        };
+    }
+    let (room_ms, room) = match vram_keep(budget, settled.saturating_sub(free) + kept) {
+        (_, u64::MAX) => (idle_ms, 0),
+        (room_ms, room) => (room_ms.max(idle_ms), room),
+    };
+    Keep {
+        idle_ms,
+        back,
+        room,
+        room_ms,
+    }
+}
+
+#[cfg(test)]
+mod vram_plan_tests {
+    use super::{vram_keep, vram_plan};
+
+    #[test]
+    fn textures_are_kept_while_the_card_has_room() {
+        let gib = 1u64 << 30;
+        assert_eq!(vram_keep(100 * gib, 79 * gib).0, 600_000);
+        // Past 80%: gentle/active/urgent capped sweeps below the admission line.
+        assert_eq!(vram_keep(100 * gib, 82 * gib), (4_000, 192 << 20));
+        assert_eq!(vram_keep(100 * gib, 88 * gib), (2_000, 384 << 20));
+        assert_eq!(vram_keep(100 * gib, 95 * gib), (1_200, 512 << 20));
+        assert_eq!(vram_keep(0, 7).0, 5_000);
+    }
+
+    #[test]
+    fn the_plan_keys_on_the_card_and_its_free_blocks() {
+        let gib = 1u64 << 30;
+        let plan = |used: u64, free: u64, open: bool| {
+            let k = vram_plan(100 * gib, used * gib, 0, 0, free * gib, open);
+            (k.idle_ms, k.back, k.room_ms, k.room)
+        };
+        // Under 80% of the card: kept for minutes, nothing goes back.
+        assert_eq!(plan(79, 0, true), (600_000, 0, 600_000, u64::MAX));
+        // The card at 88%, textures at 76%: blocks go back, no texture goes
+        // for room.
+        assert_eq!(plan(88, 12, true), (2_000, 384 << 20, 2_000, 0));
+        // Textures at 82%: room is made of what was idle 4 s, not 2.
+        assert_eq!(plan(88, 6, true), (2_000, 384 << 20, 4_000, 192 << 20));
+        // Admissions closed: by the card alone, free space or not.
+        assert_eq!(plan(88, 12, false), (2_000, 384 << 20, 2_000, 384 << 20));
+        // Never sooner for room than for the card.
+        for used in 70..100 {
+            for free in 0..30 {
+                for open in [false, true] {
+                    let (idle_ms, _, room_ms, _) = plan(used, free, open);
+                    assert!(room_ms >= idle_ms, "{used} {free} {open}");
+                }
+            }
+        }
     }
 }
 
@@ -672,8 +828,14 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    let pressured = crate::memguard::refresh_pressure();
     crate::shadow::let_go_idle();
+    crate::resource::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    if pressured {
+        crate::heaps::second();
+        crate::resource::let_go_idle();
+    }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -3800,6 +3962,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// Ranges shaders write directly in title memory through in-place
+    /// shadows: (copy, address, bytes). Already in title memory; the
+    /// submission's landing notifies what watches it.
+    placed_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3861,6 +4027,9 @@ impl DeferredRefreshBatch<'_> {
     pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
         let len = len.min(shadow.left(address)) as usize;
         let address = address as usize;
+        if len != 0 && crate::um::lazy::touches(address, len) {
+            crate::um::lazy::want(address, len);
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if self.deferred.refreshed.insert(key) {
             self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
@@ -3918,6 +4087,7 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            placed_writes,
             textures,
             writes,
             backs,
@@ -3945,6 +4115,7 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        placed_writes.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -4547,6 +4718,9 @@ impl Touch {
                         _ => {}
                     }
                 }
+                for (shadow, address, len) in &deferred.placed_writes {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
@@ -4847,6 +5021,18 @@ const WHY_FENCE: usize = 10;
 /// Then: the settles for title memory read, by what read it (a buffer
 /// copy, a fill of upload memory, another host copy).
 static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+
+/// Since the last frame-rate line: the vkd3d interop drain the page-mapping
+/// copies take (`Host::queue_drained`): [0] the lock and unlock calls
+/// together, [1] the unlock's empty submit.
+#[allow(dead_code)]
+pub(crate) static DRAIN_NS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Since the last frame-rate line: page-mapping applies that had a
+/// card-visible bind ([0]) and those with none ([1]).
+#[allow(dead_code)]
+pub(crate) static NEEDED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
@@ -6292,7 +6478,7 @@ fn relay_hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -6642,6 +6828,10 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                 add(shadow, *address, *len);
             }
         }
+        // Ranges shaders write directly into title memory (in-place shadows).
+        for (shadow, address, len) in &list.deferred().placed_writes {
+            add(shadow, *address, *len);
+        }
         // What the list's card copies write ([`copy_late`]).
         if list.has_dirty(DIRTY_CARD_DECLARED) {
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -6689,6 +6879,27 @@ fn read_backs(list: &HostList) {
     }
 }
 
+/// After the card ran what declared `back`: the ranges shaders wrote
+/// directly into title memory through in-place shadows are already there;
+/// tell what watches title memory that they changed.
+fn placed_landed_back(back: &[Declared]) {
+    let mut ranges = Vec::new();
+    for (shadow, declared) in back {
+        if shadow.in_place() {
+            ranges.extend(declared.iter().copied());
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    join_ranges(&mut ranges, []);
+    for (at, end) in ranges {
+        if end > at {
+            crate::shadow::placed_wrote(at, end - at);
+        }
+    }
+}
+
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
@@ -6702,8 +6913,8 @@ fn hand_back(back: &[Declared]) {
     // (the snapshot does not hold it).
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
-            // Done before (`Host::card_back`).
+        if shadow.carded() || shadow.in_place() {
+            // Done before (`Host::card_back`), or in title memory already.
             continue;
         }
         let mut sorted = declared.clone();
@@ -9422,6 +9633,7 @@ impl Host {
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                    placed_landed_back(&flight.back);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -11028,6 +11240,7 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         hand_back(&back);
+        placed_landed_back(&back);
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -12301,6 +12514,7 @@ impl HostList {
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
+                && deferred.placed_writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty())
             {
@@ -12524,6 +12738,9 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        if len != 0 && crate::um::lazy::touches(address, len) {
+            crate::um::lazy::want(address, len);
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -12570,6 +12787,29 @@ impl HostList {
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
+    }
+
+    /// Shaders of the list write `[address, address + len)` directly in
+    /// title memory through an in-place shadow: the bytes are already there,
+    /// and the submission's landing reports the range to what watches title
+    /// memory (`crate::shadow::placed_wrote`).
+    pub(crate) fn defer_placed_write(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        if crate::um::lazy::touches(address, len) {
+            crate::um::lazy::want(address, len);
+        }
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 62);
+        if deferred.refreshed.insert(key) {
+            deferred.placed_writes.push((shadow.clone(), address, len));
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -13703,7 +13943,28 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     while offset < len {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
-        let remaining = len - offset;
+        let mut remaining = len - offset;
+        if crate::um::lazy::touches(at as usize, remaining) {
+            let (piece, n) = crate::um::lazy::run(at as usize, remaining);
+            match piece {
+                crate::um::lazy::Piece::Through(_) => {
+                    if !read(at, to, n) {
+                        read_pieces(at, to, n, true);
+                    }
+                    offset += n;
+                    continue;
+                }
+                crate::um::lazy::Piece::Hole => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                    // SAFETY: this path is only used with a writable host destination.
+                    unsafe { to.write_bytes(0, n) };
+                    offset += n;
+                    continue;
+                }
+                crate::um::lazy::Piece::Plain => remaining = n,
+            }
+        }
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
@@ -13711,7 +13972,8 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
             read_pieces(at, to, remaining, true);
-            break;
+            offset += remaining;
+            continue;
         }
         // Diagnostics: a guard page in a copy's range (a thread's stack
         // beside title memory), said once per region.
@@ -13931,9 +14193,27 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // In place, with no call into the system (`crate::safecopy`), where
-    // the source is known readable; else the kernel, as before.
-    if in_place && crate::safecopy::read(src, dst, len) {
+    if in_place && crate::safecopy::on() {
+        // On cached APU memory the ordinary copy reads the same bytes through
+        // the cache the title wrote them into; a write-combined card mapping
+        // wants the streaming read. A partial or lazy range stays with the
+        // lazy-aware copy below, whose walk and fault handler make sparse
+        // reads safe.
+        if len >= 64 && crate::um::touches_card(src as usize, len) {
+            let whole = if crate::um::host_read_cached(src as usize, len) {
+                unsafe { crate::safecopy::copy(dst, src, len) }
+            } else {
+                unsafe { crate::safecopy::read_wc(dst, src, len) }
+            };
+            if whole {
+                crate::um::VRAM_READ.fetch_add(len as u64, Ordering::Relaxed);
+            }
+            return whole;
+        }
+        if crate::safecopy::read(src, dst, len) {
+            return true;
+        }
+    } else if in_place && crate::safecopy::read(src, dst, len) {
         return true;
     }
     if !in_place {
@@ -14052,6 +14332,53 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 impl Host {
+    /// Drains the host graphics queue's pending work through the vkd3d
+    /// interop lock before a page-mapping apply, so a card-visible bind
+    /// changes the page tables only when no submission that may still read
+    /// the old mapping is in flight.
+    pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
+        use windows::core::{GUID, HRESULT, Interface};
+        const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
+        type Lock =
+            unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> HRESULT;
+        type Release = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+        let mut interop: *mut std::ffi::c_void = std::ptr::null_mut();
+        let found = unsafe { self.device.query(&INTEROP, &mut interop) };
+        if found.is_err() || interop.is_null() {
+            return f();
+        }
+        let (lock, unlock, release) = unsafe {
+            let table = *(interop as *const *const usize);
+            (
+                std::mem::transmute::<usize, Lock>(*table.add(11)),
+                std::mem::transmute::<usize, Lock>(*table.add(12)),
+                std::mem::transmute::<usize, Release>(*table.add(2)),
+            )
+        };
+        let queue = self.queues[crate::queues::GRAPHICS].as_raw();
+        let began = std::time::Instant::now();
+        unsafe {
+            if lock(interop, queue).is_ok() {
+                let locked = std::time::Instant::now();
+                let _ = unlock(interop, queue);
+                DRAIN_NS[1].fetch_add(
+                    std::time::Instant::now()
+                        .duration_since(locked)
+                        .as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+            }
+            DRAIN_NS[0].fetch_add(
+                std::time::Instant::now()
+                    .duration_since(began)
+                    .as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            release(interop);
+        }
+        f()
+    }
+
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need, counted in `pool`
     /// (`crate::hostmem`).
@@ -15419,6 +15746,30 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The card's own memory (DXGI's local group): the heap every
+    /// `D3D12_HEAP_TYPE_DEFAULT` allocation — title textures, render
+    /// targets, host copies placed on the card — is cut from. On Strix Halo
+    /// its budget can bind long before unified RAM does, so admission and
+    /// eviction decisions must key on this and not on the unified figure.
+    pub(crate) fn card_memory(&self) -> Option<[u64; 4]> {
+        self.video_memory()
+    }
+
+    /// The unified-memory view for staging and host-RAM budgets on Strix
+    /// Halo: total physical RAM less the host reserve, with the two DXGI
+    /// groups' usage summed for the current-use field. Unlike
+    /// [`Self::card_memory`], this never shrinks as the title allocates.
+    /// Holds the unified-memory view for callers that budget RAM/staging
+    /// separately from the card heap. Kept available even before every
+    /// consumer is migrated from `video_memory()`.
+    #[allow(dead_code)]
+    pub(crate) fn unified_memory(&self) -> Option<[u64; 4]> {
+        let [_own_budget, own_used, shared_budget, shared_used] = self.video_memory()?;
+        let unified = unified_budget();
+        let used = own_used.saturating_add(shared_used).min(unified);
+        Some([unified, used, shared_budget.min(unified), shared_used.min(unified)])
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -15468,16 +15819,6 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
-    }
-
-    /// The host adapter's dedicated video memory in bytes (its physical
-    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
-    /// budget this does not move with other processes or `--card-budget`.
-    pub(crate) fn adapter_memory(&self) -> u64 {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

@@ -1,0 +1,58 @@
+# Settings for the Strix Halo Linux stack (the scripts also carry these
+# defaults; uncomment a line in run.conf to change it). Lines here are read by
+# run.sh, valhalla/play.sh and the launcher.
+#
+# Format: comments above a NAME=default line are its description;
+# "# choices: a|b|c" lists the values the launcher/menu cycles through.
+
+# Console profile the title sees.
+# choices: series-x|series-s
+CONSOLE=series-x
+
+# Output size (target runtime variable).
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+LARP_RESOLUTION=2560x1440
+
+# Window mode: borderless (default) or windowed.
+# choices: borderless|windowed
+LARP_DISPLAY_MODE=borderless
+
+# Frame-rate cap.
+# choices: 20|30|40|60
+LARP_FRAME_RATE=60
+
+# Upscaler. FSR on AMD; quality 0.6667 is the target runtime quality scale.
+# choices: fsr|off
+LARP_UPSCALER=fsr
+LARP_UPSCALER_SCALE=0.6667
+
+# AMD frame generation (off by default; 2x with FSR). The script aliases FG=1
+# and FSR=1 also work.
+LARP_FRAME_GENERATION=off
+LARP_FRAME_GENERATOR=fsr
+
+# Host ray tracing: off (Strix default) or hardware.
+LARP_RT=off
+
+# Separate 4K HUD/menu plane with FSR frame generation: 1 turns it on.
+LARP_4K_UI_PLANE=
+
+# Skip title movies/intro.
+# LARP_SKIP_BINK=1
+# LARP_SKIP_INTRO=1
+
+# Script controls:
+# KBM_PC=1 enables mouse/keyboard through a bindings.ini in the data folder;
+# NATIVE_INPUT=0 disables the dedicated raw-input thread under Wine;
+# ONE_PAD=1 keeps pad + keyboard/mouse on one host slot.
+KBM_PC=1
+NATIVE_INPUT=0
+ONE_PAD=1
+
+# MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
+# choices: 2048|4096|8192|12288
+KEEP_FREE=8192
+
+# Optional extras: INPUT_SCRIPT=<path> (target scripted input), CAPTURE=1,
+# LARP_FRAMETIMES=<file>, MUTE=1, PROTON=/path/to/Proton, PREFIX=<wineprefix>.
+MUTE=

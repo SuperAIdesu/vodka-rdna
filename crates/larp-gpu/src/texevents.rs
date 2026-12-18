@@ -1090,6 +1090,67 @@ impl Late {
     }
 }
 
+/// `LARP_TEXEVENTS_DIRECT` (default on; `0`/`off`/`false`/`no` disables): an
+/// upload whose whole source is one contiguous range of safe cached unified
+/// memory is detiled directly from title memory into upload memory instead
+/// of first being copied into the thread-local host staging buffer. When the
+/// range is not safe (not cached UMA, lazy holes or scattered windows, not
+/// committed, several sparse runs), the existing staged read path is used
+/// unchanged.
+fn direct_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    !value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = direct_flag_on(std::env::var_os("LARP_TEXEVENTS_DIRECT").as_deref());
+        tracing::info!(on, "texture events: direct detile from unified title memory (LARP_TEXEVENTS_DIRECT)");
+        on
+    })
+}
+
+/// Whether an upload of `size` bytes whose material is `runs` may detile
+/// straight from title memory: the gate is on, the runs are one full range
+/// from 0 (no sparse slices or gaps to synthesize), and `ready` reports the
+/// range directly readable (cached, committed unified memory).
+fn direct_allowed(gate: bool, size: usize, runs: &[(u64, u64)], ready: bool) -> bool {
+    gate && ready && size > 0 && matches!(runs, [(0, len)] if *len == size as u64)
+}
+
+/// The title-memory address to detile directly from, if safe; `None` falls
+/// back to [`with_runs`]'s host staging copy.
+fn direct_source(address: u64, size: usize, runs: &[(u64, u64)]) -> Option<*const u8> {
+    if !direct_enabled() || size == 0 || !matches!(runs, [(0, len)] if *len == size as u64) {
+        return None;
+    }
+    let at = address as *const u8;
+    direct_allowed(true, size, runs, crate::texture::direct_detile_ready(at, size)).then_some(at)
+}
+
+/// Calls `f` with `size` bytes from `address` of which `runs` are material:
+/// directly from title memory when [`direct_source`] allows it (no staging
+/// copy), else through [`with_runs`]'s thread-local staging read. Returns the
+/// staged read's missing bytes (0 on the direct path).
+fn with_upload_bytes<R>(
+    address: u64,
+    size: usize,
+    runs: &[(u64, u64)],
+    reader: Reader,
+    f: impl FnOnce(&[u8]) -> R,
+) -> (R, u64) {
+    if let Some(at) = direct_source(address, size, runs) {
+        // SAFETY: `direct_detile_ready` established `[at, at + size)` is
+        // committed, cached unified memory that can be read directly.
+        let bytes = unsafe { std::slice::from_raw_parts(at, size) };
+        return (f(bytes), 0);
+    }
+    with_runs(address, size, runs, reader, f)
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -1158,7 +1219,7 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    let (detiled, _missing) = with_upload_bytes(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
@@ -3849,6 +3910,13 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     uploaded
 }
 
+/// Whether an upload from title memory leaves out subresource `sub`: one a
+/// submitted list copied or resolved into, when only part of the texture is
+/// host-written (`gpu`; `LARP_KEEP_GPU_WRITTEN`, [`crate::texture::GpuWritten`]).
+fn subresource_kept_out(sub: u32, gpu: Option<&crate::texture::GpuWritten>) -> bool {
+    gpu.is_some_and(|g| g.submitted_of(sub, 1) != 0)
+}
+
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none.
 fn feed_made(
@@ -3867,7 +3935,13 @@ fn feed_made(
             unmade.push(t.resource);
             continue;
         };
-        if !counts.host_wrote && crate::texture::host_wrote(t.resource as usize)
+        let wrote = crate::texture::host_wrote(t.resource as usize);
+        // A texture the host GPU wrote is still left out whole, as before:
+        // once any copy was recorded (`host_wrote`), unless the bookkeeping
+        // tells apart the subresources copied into, in which case only
+        // those whose lists were submitted are left out below.
+        let gpu_partial = crate::texture::keep_gpu_written() && wrote && host.gpu_written.partial();
+        if (!counts.host_wrote && wrote && !gpu_partial)
             || t.placed && !crate::resource::evented(t.resource)
         {
             add(counts.left + kind, 1);
@@ -3918,6 +3992,17 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
+        // Every subresource this event would upload was written by a
+        // submitted list: nothing of the event goes up.
+        if gpu_partial
+            && footprints
+                .subresources
+                .iter()
+                .all(|&sub| host.gpu_written.submitted_of(sub, 1) != 0)
+        {
+            add(counts.left + kind, 1);
+            continue;
+        }
         jobs.push((t.resource, kind, host, layout, footprints, runs));
     }
     if jobs.is_empty() {
@@ -3928,11 +4013,13 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+    let ((), _missing) = with_upload_bytes(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
         for (resource, kind, host, layout, f, _) in jobs {
+            let gpu_partial =
+                crate::texture::keep_gpu_written() && crate::texture::host_wrote(resource as usize) && host.gpu_written.partial();
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -3946,16 +4033,22 @@ fn feed_made(
                 }
                 continue;
             }
-            let copies = f
+            let gpu = gpu_partial.then_some(&host.gpu_written);
+            let copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> = f
                 .parts
                 .iter()
                 .zip(&f.subresources)
+                .filter(|&(_, &sub)| !subresource_kept_out(sub, gpu))
                 .map(|(p, &sub)| {
                     let mut footprint = p.footprint;
                     footprint.Offset += offset;
                     (sub, footprint)
                 })
                 .collect();
+            if copies.is_empty() {
+                add(counts.left + kind, 1);
+                continue;
+            }
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
@@ -5647,5 +5740,84 @@ mod arena_tests {
             seen[super::texevent_shard_for(0x1000_0000 + i * 0x1_0000, 4)] = true;
         }
         assert_eq!(seen, [true; 4]);
+    }
+}
+
+#[cfg(test)]
+mod direct_upload_tests {
+    use std::ffi::OsStr;
+
+    use super::{direct_allowed, direct_flag_on};
+
+    #[test]
+    fn direct_gate_defaults_on_and_accepts_explicit_disable() {
+        assert!(direct_flag_on(None), "unset must default on");
+        for v in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!direct_flag_on(Some(OsStr::new(v))), "{v:?} must keep direct off");
+        }
+        for v in ["", "1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
+            assert!(direct_flag_on(Some(OsStr::new(v))), "{v:?} must keep/enable direct");
+        }
+    }
+
+    #[test]
+    fn direct_upload_needs_gate_full_run_and_ready_memory() {
+        let full = [(0u64, 64u64)];
+        assert!(direct_allowed(true, 64, &full, true));
+        // Gate off (the default) keeps the existing host staging path.
+        assert!(!direct_allowed(false, 64, &full, true));
+        // Unsupported/refused ranges fall back to staging.
+        assert!(!direct_allowed(true, 64, &full, false), "unreadable/unsupported memory falls back");
+        assert!(!direct_allowed(true, 0, &[(0, 0)], true), "empty upload falls back");
+        // Sparse or partial runs and size mismatches fall back.
+        assert!(!direct_allowed(true, 64, &[(0, 32), (32, 32)], true), "split runs stay staged");
+        assert!(!direct_allowed(true, 64, &[(16, 64)], true), "nonzero offset stays staged");
+        assert!(!direct_allowed(true, 64, &[(0, 32)], true), "short run stays staged");
+        assert!(!direct_allowed(true, 32, &[(0, 64)], true), "oversized run stays staged");
+    }
+}
+
+#[cfg(test)]
+mod gpu_written_upload_tests {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::subresource_kept_out;
+    use crate::texture::GpuWritten;
+
+    fn texture(levels: u16) -> GpuWritten {
+        GpuWritten::of(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        })
+    }
+
+    #[test]
+    fn a_partial_host_write_spares_only_the_submitted_levels() {
+        let w = texture(2);
+        w.record(Some(1));
+        // Recorded but not submitted yet: the upload still brings it (the
+        // later list's copy runs after the upload).
+        assert!(w.partial());
+        assert!(!subresource_kept_out(1, Some(&w)));
+        w.submit(w.record(Some(1)));
+        // Submitted: left out; the other level is still uploaded.
+        assert!(subresource_kept_out(1, Some(&w)));
+        assert!(!subresource_kept_out(0, Some(&w)));
+        // Whole texture: skipped whole by `whole()`, not per subresource.
+        w.record(Some(0));
+        assert!(w.whole());
+        assert!(!w.partial());
     }
 }

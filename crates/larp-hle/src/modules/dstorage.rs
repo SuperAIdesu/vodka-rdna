@@ -10,8 +10,8 @@
 //! per level, counted in bytes), with at most the staging buffer's worth of
 //! compressed source in flight. Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
-//! destination, an address (a request whose destination is physical pages
-//! fails, [`execute`]). Completion is what stays
+//! destination, an address or physical pages (through xmem's page table).
+//! Completion is what stays
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
@@ -892,15 +892,14 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// the file and the destination. A file source holds its bytes; a memory
+/// source is already in hand. zlib followed by BCPack holds a second
+/// buffer for the inflated stream.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
@@ -961,17 +960,17 @@ fn close_lane(id: u64) {
 struct Request {
     options: u64,
     /// An address, or with `PAGE_DESTINATION` an array of 64 KiB page
-    /// numbers (such a request fails, [`execute`]).
+    /// numbers.
     destination: *mut c_void,
     /// With `PAGE_DESTINATION`, the low 16 bits are where in the first page
     /// the destination starts.
-    _page_offset: u64,
+    page_offset: u64,
     destination_size: u32,
     /// Our file object, or with `MEMORY_SOURCE` an address.
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Compressed size between two decompression stages.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -988,7 +987,7 @@ impl Request {
     /// Our file object for a file-backed request (`None` for memory sources,
     /// unsupported options that never dereference `source`, or null; larp #5461).
     fn file_source(&self) -> Option<*mut Instance<File>> {
-        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+        (self.options & !(ZLIB | BCPACK | PAGE_DESTINATION) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
 }
@@ -1056,10 +1055,9 @@ const ZLIB: u64 = 1;
 /// Bits 1-4: decode BCPack data of this BC format number (0: none).
 const BCPACK: u64 = 0xf << 1;
 /// The destination is physical pages: the title's streaming pager's pool
-/// named its pages so, and it does not run (`larp_gpu::pager`), so every
-/// read names its destination by address. A request with it fails, said
-/// once ([`execute`]).
+/// names its pages so, and the read writes them through xmem's page table.
 const PAGE_DESTINATION: u64 = 1 << 21;
+const PAGE: usize = 64 * 1024;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
@@ -1235,20 +1233,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
-    if options & PAGE_DESTINATION != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                options = format_args!("{options:#x}"),
-                destination_size = request.destination_size,
-                name = text(request.name),
-                "dstorage: requests that name their destination by physical pages are not supported: they fail \
-                 with their destinations unwritten"
-            );
-        });
-        return Err(E_NOTIMPL);
-    }
-    if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
+    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
     if request.source.is_null() || request.destination.is_null() {
@@ -1562,21 +1547,54 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Notifies the GPU side that bytes `[at, at + len)` arrived from storage.
+fn written(at: usize, len: usize) {
+    larp_gpu::stream_completed(at, len);
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
-/// rest (GPU address = CPU address), so the address is written in place.
-/// `into` is where the destination lies, asked at the request's enqueue
-/// ([`Command::Read`]). One inside a mip handle's transient buffer
-/// (`larp_gpu::mips::read_into`) is the layer's own memory: written
-/// there, with nothing announced. One that is a handle, or that runs past
-/// such a buffer, is no memory to write: the request fails.
+/// rest (GPU address = CPU address), so an address is written in place (or
+/// through the unified-memory lazy table when its pages are bound there);
+/// physical pages are written through xmem's page window when consecutive
+/// in one allocation, else through a buffer. `into` is where an address
+/// destination lies, asked at the request's enqueue ([`Command::Read`]).
+/// One inside a mip handle's transient buffer (`larp_gpu::mips::read_into`)
+/// is the layer's own memory: written there, with nothing announced. One
+/// that is a handle, or that runs past such a buffer, is no memory to write:
+/// the request fails.
 fn into_destination(
     request: &Request,
     into: Option<&Destination>,
     len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: into the destination");
+    if request.options & PAGE_DESTINATION != 0 {
+        let offset = (request.page_offset & 0xffff) as usize;
+        let list = request.destination.cast();
+        let mut pages = page_list(list, offset, len);
+        // The title sees its destination through the pages its list names:
+        // if it names others by the time the data is written, they get it as
+        // well.
+        for _ in 0..3 {
+            into_pages(&pages, offset, len, &mut fill)?;
+            let now = read_list(list, offset, len);
+            if now == pages || !super::xmem::pages_known(&now, offset, len) {
+                break;
+            }
+            tracing::warn!(
+                list = format_args!("{list:p}"),
+                offset,
+                len,
+                first = pages.first(),
+                first_now = now.first(),
+                "dstorage: a destination's page list changed during the write; written to its new pages too"
+            );
+            pages = now;
+        }
+        return Ok(());
+    }
     match into {
         Some(Destination::Title) => {}
         Some(Destination::Buffer(_)) => {
@@ -1593,23 +1611,176 @@ fn into_destination(
             zero_rest(out, written);
             return Ok(());
         }
-        // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
     }
-    // Opens the guarded blocks. `fill` writes from user mode (a file read is
-    // read beside first, see `execute`), so a block guarded again meanwhile
-    // faults into the guard instead of failing the write.
-    larp_gpu::kernel_write_begins(request.destination as usize, len);
+    let at = request.destination as usize;
+    if larp_gpu::um::lazy::bound(at, len) {
+        return into_bound(at, len, fill);
+    }
+    // Opens the guarded blocks and keeps refreshes from guarding them again
+    // while the destination is written. `fill` writes from user mode (a file
+    // read is read beside first, see `execute`), so a block guarded again
+    // meanwhile faults into the guard instead of failing the write.
+    let writing = larp_gpu::kernel_writing(at, len);
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
-    // The GPU side is told the bytes changed once they are in: `fill` reads
-    // the file and decodes, and told before it a submission or a texture
-    // drain that began meanwhile took the destination half written, with
-    // nothing to tell it again. (After a failure too: part may be written.)
-    larp_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
+    let filled = fill(out);
+    drop(writing);
+    let n = match filled {
+        Ok(n) if n <= len => n,
+        Ok(_) => return Err(E_INVALIDARG),
+        Err(e) => {
+            larp_gpu::kernel_will_write(at, len);
+            return Err(e);
+        }
+    };
+    // The GPU side is told the bytes changed once they are in.
+    larp_gpu::stream_completed(at, n);
+    Ok(())
+}
+
+fn into_bound(
+    at: usize,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let filled = match larp_gpu::um::lazy::linear(at, len) {
+        Some(window) => fill(unsafe { std::slice::from_raw_parts_mut(window as *mut u8, len) }),
+        None => {
+            let mut data = vec![0; len];
+            fill(&mut data).and_then(|n| {
+                if n <= len && !larp_gpu::um::lazy::put(at, &data[..n]) {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        len,
+                        "dstorage: a destination's pages were unmapped during the write; its request fails"
+                    );
+                    return Err(E_INVALIDARG);
+                }
+                Ok(n)
+            })
+        }
+    };
+    let n = match filled {
+        Ok(n) if n <= len => n,
+        Ok(_) => return Err(E_INVALIDARG),
+        Err(e) => {
+            larp_gpu::kernel_will_write(at, len);
+            return Err(e);
+        }
+    };
+    written(at, n);
+    Ok(())
+}
+
+/// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
+fn into_pages(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    // Consecutive pages of one allocation (the usual case): written in
+    // place through one view.
+    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        match fill(window.bytes()) {
+            Ok(n) if n <= len => super::xmem::pages_written(pages, offset, n),
+            Ok(_) => return Err(E_INVALIDARG),
+            Err(e) => {
+                for (at, bytes) in super::xmem::shown_at(pages, offset, len) {
+                    larp_gpu::kernel_will_write(at, bytes);
+                }
+                return Err(e);
+            }
+        }
+        return Ok(());
+    }
+    let mut data = vec![0; len];
+    let n = fill(&mut data)?;
+    if n > len {
+        return Err(E_INVALIDARG);
+    }
+    // A page the title has just made, or a view the host refuses for a moment
+    // (commit or address space short while a load maps many at once), can come
+    // right a little later: tried again before the request fails.
+    let retries = 12;
+    let mut done = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut tries = 0;
+    while !done && tries < retries {
+        std::thread::sleep(std::time::Duration::from_millis(
+            (2u64 << tries.min(6)).min(128),
+        ));
+        tries += 1;
+        done = super::xmem::write_physical(pages, offset, &data[..n]);
+    }
+    if done {
+        super::xmem::pages_written(pages, offset, n);
+        if tries > 0 {
+            tracing::info!(
+                offset,
+                len,
+                tries,
+                "dstorage: a destination's physical pages written after a retry"
+            );
+        }
+        Ok(())
+    } else {
+        let known = super::xmem::pages_known(pages, offset, len);
+        tracing::warn!(
+            known,
+            last_error = std::io::Error::last_os_error().raw_os_error(),
+            "dstorage: retries used up"
+        );
+        tracing::warn!(
+            offset,
+            len,
+            pages = pages.len(),
+            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+        );
+        Err(E_INVALIDARG)
+    }
+}
+
+/// The page numbers `list` holds now, one per 64 KiB of destination.
+fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
+    (0..(offset + len).div_ceil(PAGE))
+        // SAFETY: the title passes a page number per 64 KiB of destination,
+        // which holds at least `len` bytes from `offset`; it may be writing
+        // them.
+        .map(|i| unsafe { list.add(i).read_volatile() })
+        .collect()
+}
+
+/// The request's page numbers. A list is the part of the title's own page
+/// table (one number per 64 KiB of its address range) that describes the
+/// destination, filled in when the title submits the batch, so it is valid
+/// here. It is only ever overwritten: an address the title unmapped keeps
+/// the number of the page it had, which the title maps elsewhere soon after,
+/// so a number the title owns says nothing about whether it is the right
+/// one. Page 0 does (an address never mapped yet): a list with a page the
+/// title does not own is read again for a while, up to 1.5 s; what it holds
+/// then is used as it is.
+fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
+    let mut pages = read_list(list, offset, len);
+    if super::xmem::pages_known(&pages, offset, len) {
+        return pages;
+    }
+    // Timed from here: what took long before was the lock on the page table
+    // (which the title's mapping calls hold), not the list.
+    let started = std::time::Instant::now();
+    let mut known = false;
+    while !known && started.elapsed().as_millis() < 1500 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        pages = read_list(list, offset, len);
+        known = super::xmem::pages_known(&pages, offset, len);
+    }
+    tracing::warn!(
+        ms = started.elapsed().as_millis() as u64,
+        known,
+        "dstorage: a destination's page list was not filled in yet"
+    );
+    pages
 }
 
 /// Zeroes `out` from `written` on (nothing when the bytes written fill it).
@@ -1724,7 +1895,7 @@ mod queue_tests {
         Request {
             options,
             destination: std::ptr::null_mut(),
-            _page_offset: 0,
+            page_offset: 0,
             destination_size: source_size,
             source: std::ptr::null(),
             offset: 0,
@@ -1743,6 +1914,28 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+        let mut plain = test_req(300, 0);
+        plain.intermediate_size = 500;
+        // A plain file read holds only its source; the unused intermediate
+        // size costs nothing.
+        assert_eq!(staging_bytes(&plain), 300);
+
+        let mut both = test_req(300, ZLIB | BCPACK);
+        both.intermediate_size = 500;
+        // zlib into an intermediate buffer, then BCPack out of it: the two
+        // buffers overlap, so both are charged.
+        assert_eq!(staging_bytes(&both), 800);
+
+        let mut memory = test_req(300, MEMORY_SOURCE);
+        memory.intermediate_size = 500;
+        // A memory source is already in hand; only a second stage buffers.
+        assert_eq!(staging_bytes(&memory), 0);
+        memory.options |= ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&memory), 500);
     }
 
     #[test]

@@ -408,10 +408,37 @@ pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
 }
 
+/// Only the containers whose logged hashes are in `wanted`, from `dir`'s
+/// shader store. The store hashes every container it holds; keeping only the
+/// wanted ones bounds memory for offline warm workers (which take a batch).
+pub(crate) fn containers_for_in(dir: &Path, wanted: &HashSet<String>) -> HashMap<String, Vec<u8>> {
+    let mut out = HashMap::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default();
+    if !bytes.starts_with(SHADERS_TAG) {
+        return out;
+    }
+    let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        if wanted.contains(&hash) {
+            out.insert(hash, container.to_vec());
+        }
+    }
+    out
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    quads_in(dir)
+}
+
+/// [`quads`] from `dir`'s files, without the cache folder configured.
+pub(crate) fn quads_in(dir: &Path) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
@@ -419,6 +446,11 @@ pub(crate) fn quads() -> HashSet<String> {
 /// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    drawn_in(dir)
+}
+
+/// [`drawn`] from `dir`'s files, without the cache folder configured.
+pub(crate) fn drawn_in(dir: &Path) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
@@ -565,7 +597,35 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
+    list_in(dir)
+}
+
+/// [`list`] from `dir`'s files, without the cache folder configured.
+pub(crate) fn list_in(dir: &Path) -> Vec<Listed> {
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+/// Only the creations at the record numbers in `wanted`, from `dir`'s file.
+/// The records between are skipped without decoding their bodies, so an
+/// offline warm worker pays for the ones it was handed.
+pub(crate) fn list_at(dir: &Path, wanted: &HashSet<usize>) -> Vec<(usize, Listed)> {
+    let bytes = std::fs::read(dir.join(FILE)).unwrap_or_default();
+    let mut out = Vec::new();
+    if !bytes.starts_with(TAG) {
+        return out;
+    }
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut n = 0usize;
+    while let Some(len) = at.u32() {
+        let Some(body) = at.bytes(len as usize) else { break };
+        if wanted.contains(&n)
+            && let Some(record) = listed(body)
+        {
+            out.push((n, record));
+        }
+        n += 1;
+    }
+    out
 }
 
 /// The folder beside the program a release ships a list of the title's

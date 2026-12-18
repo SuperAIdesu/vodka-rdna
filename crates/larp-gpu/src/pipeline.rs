@@ -1151,6 +1151,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
+pub mod known;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
